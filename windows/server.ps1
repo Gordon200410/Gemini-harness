@@ -27,9 +27,47 @@ $Shell = if ($OnWindows) { 'powershell.exe' } else { 'pwsh' }
 $Skip  = @('.godot', 'node_modules', '.git', '.svn', '.hg', '__pycache__', '.venv', 'venv', '.next', 'dist', 'build', '.idea', '.vs')
 $Bg    = [hashtable]::Synchronized(@{})
 # 各執行緒共用的狀態
-$State = [hashtable]::Synchronized(@{ Seq = 0; Tasks = [hashtable]::Synchronized(@{}); Info = $null; PageAt = [datetime]::MinValue; OpenAt = [datetime]::MinValue; Seen = [datetime]::UtcNow; GodotRunId = ''; GodotVer = [hashtable]::Synchronized(@{}); ImportSig = [hashtable]::Synchronized(@{}) })
+$State = [hashtable]::Synchronized(@{ Seq = 0; Tasks = [hashtable]::Synchronized(@{}); Info = $null; PageAt = [datetime]::MinValue; OpenAt = [datetime]::MinValue; Seen = [datetime]::UtcNow; GodotRunId = ''; GodotVer = [hashtable]::Synchronized(@{}); ImportSig = [hashtable]::Synchronized(@{}); MinUntil = [datetime]::MinValue; MinSkip = @(); Restore = $false })
 
-function Open-UI {
+# 找出對話台的 Edge 視窗（用 Windows 內建的 UI Automation）
+function UI-Windows {
+  Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+  $cond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ClassNameProperty, 'Chrome_WidgetWin_1')
+  foreach ($w in [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)) {
+    try {
+      $c = $w.Current
+      if ($c.Name -notmatch 'Gemini 對話台' -or $c.Name -match 'Edge$') { continue }   # 一般瀏覽器分頁的標題以 Edge 結尾，不要動它
+      if ((Get-Process -Id $c.ProcessId).ProcessName -ne 'msedge') { continue }
+      $w
+    } catch { }
+  }
+}
+function Set-UIState($w, [string]$to) {
+  $w.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([System.Windows.Automation.WindowVisualState]$to)
+}
+# 主迴圈定時呼叫：Claude 開的視窗連上後縮到最小；需要使用者按允許時再叫出來
+function Tidy-UI {
+  if (-not $OnWindows) { return }
+  $now = [datetime]::UtcNow
+  try {
+    if ($State.Restore) {
+      $State.Restore = $false; $State.MinUntil = [datetime]::MinValue
+      foreach ($w in @(UI-Windows)) { Set-UIState $w 'Normal' }
+    } elseif ($State.MinUntil -gt $now -and $State.PageAt -gt $State.OpenAt) {
+      if ($State.Info -and -not $State.Info.has_key) { $State.MinUntil = [datetime]::MinValue; return }   # 還沒填金鑰：留在畫面上
+      foreach ($w in @(UI-Windows)) {
+        if ($State.MinSkip -contains $w.Current.NativeWindowHandle) { continue }
+        Set-UIState $w 'Minimized'; $State.MinUntil = [datetime]::MinValue; Log '已把對話台視窗縮到最小'
+      }
+    }
+  } catch { $State.MinUntil = [datetime]::MinValue; Log ('無法調整對話台視窗：' + $_.Exception.Message) }
+}
+
+# $min：由 Claude 開啟時用，視窗連上後自動縮到最小（原本就開著的視窗不動）
+function Open-UI([bool]$min) {
+  if ($min -and $OnWindows) {
+    try { $State.MinSkip = @(UI-Windows | ForEach-Object { $_.Current.NativeWindowHandle }); $State.MinUntil = [datetime]::UtcNow.AddSeconds(40) } catch { Log ('無法自動縮小：' + $_.Exception.Message) }
+  }
   $State.OpenAt = [datetime]::UtcNow
   $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") |
     Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
@@ -517,7 +555,7 @@ function Godot-Run($b) {
 
 function Page-Alive { return (([datetime]::UtcNow - $State.PageAt).TotalSeconds -lt 12) }
 # 對話台視窗沒開就幫忙開；剛開過的 25 秒內不重複開
-function Ensure-UI { if (-not (Page-Alive) -and ([datetime]::UtcNow - $State.OpenAt).TotalSeconds -gt 25) { Open-UI } }
+function Ensure-UI { if (-not (Page-Alive) -and ([datetime]::UtcNow - $State.OpenAt).TotalSeconds -gt 25) { Open-UI $true } }
 function Task-View($t, [bool]$full) {
   $st = $t.status
   # 執行任務的視窗超過 90 秒沒有消息：視窗多半被關掉了
@@ -766,6 +804,7 @@ function Handle($ctx) {
     '/api/task-update' {
       $t = $State.Tasks[[string]$b.snap.id]
       if (-not $t) { throw '找不到任務。' }
+      if ($b.snap.status -eq 'waiting' -and -not ($t.snap -and $t.snap.status -eq 'waiting')) { $State.Restore = $true }
       $t.snap = $b.snap; $t.at = [datetime]::UtcNow
       if (@('done', 'error', 'stopped', 'limit') -contains $b.snap.status) { $t.status = $b.snap.status }
       Send $ctx 200 @{ ok = $true }
@@ -781,7 +820,7 @@ Write-Host "  網址：$Url"
 Write-Host '  關閉這個視窗就會停止。程式代理執行的指令會記錄在下方。'
 Write-Host ''
 Log '伺服器已啟動'
-Open-UI
+Open-UI ([bool]$Auto)
 
 # 清掉 7 天前留下的暫存記錄
 try { Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'gemini-harness-*' -File | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } | Remove-Item -Force -ErrorAction SilentlyContinue } catch { }
@@ -818,6 +857,7 @@ while ($Listener.IsListening) {
     $w = $Working[$i]
     if ($w.wait.IsCompleted) { try { [void]$w.ps.EndInvoke($w.wait) } catch { }; $w.ps.Dispose(); $Working.RemoveAt($i) }
   }
+  if ($State.Restore -or $State.MinUntil -gt [datetime]::UtcNow) { Tidy-UI }
   if ($Auto -and $Working.Count -eq 0 -and ([datetime]::UtcNow - $State.Seen).TotalMinutes -gt 10) { Log '閒置超過 10 分鐘，自動結束'; break }
 }
 $Listener.Stop()

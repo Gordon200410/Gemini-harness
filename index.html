@@ -560,7 +560,7 @@ const FALLBACK_MODELS = [
   {id:'gemma-4-26b-a4b-it', name:'Gemma 4 26B'}
 ];
 const LIST_VER = 5;
-const VERSION = '1.27.0';
+const VERSION = '1.27.1';
 /* 只留文字對話模型；語音、Live、影像、嵌入、代理等一律排除 */
 const NOT_CHAT = /(embedding|image|banana|tts|live|audio|aqa|robotics|computer-use|transcribe|translate|omni|lyria|veo|imagen|research|antigravity|decision|learnlm|-latest$|-\d{3}$|-\d{2}-\d{4}$|^gemini-[12]\.[05]-.*exp|^gemini-2\.0|^gemini-1)/;
 const isChat = id => (/^gemini-/.test(id) || /^gemma-4/.test(id)) && !NOT_CHAT.test(id);
