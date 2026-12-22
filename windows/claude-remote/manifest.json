@@ -1,0 +1,29 @@
+{
+  "manifest_version": "0.3",
+  "name": "gemini-harness-remote",
+  "display_name": "Gemini 對話台遙控",
+  "version": "1.0.0",
+  "description": "讓 Claude 自動開啟 Gemini 對話台，把寫程式的任務交給它的程式代理並取回結果。",
+  "author": { "name": "Gordon Chou" },
+  "icon": "icon.png",
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.js", "${user_config.allowed_dirs}"],
+      "env": { "HARNESS_DIR": "${user_config.harness_dir}" }
+    }
+  },
+  "tools": [
+    { "name": "harness_status", "description": "查看對話台狀態，沒開時自動啟動" },
+    { "name": "harness_run", "description": "指派任務給 Gemini 的程式代理" },
+    { "name": "harness_wait", "description": "等待並查看任務結果" },
+    { "name": "harness_stop", "description": "停止任務" }
+  ],
+  "user_config": {
+    "harness_dir": { "type": "directory", "title": "對話台資料夾", "description": "放 server.ps1 與 index.html 的資料夾", "required": true, "default": "${DOCUMENTS}/gemini app/Gemini-harness" },
+    "allowed_dirs": { "type": "directory", "title": "Claude 可以指派任務的資料夾", "description": "只有這些資料夾（含子資料夾）裡的專案能由 Claude 指派任務", "multiple": true, "required": true, "default": ["${DOCUMENTS}/game"] }
+  },
+  "compatibility": { "platforms": ["win32"], "runtimes": { "node": ">=18.0.0" } }
+}

@@ -2,21 +2,35 @@
 # 只用 Windows 內建的 PowerShell（5.1 以上），不需要安裝任何東西。
 # 提供對話台網頁，以及「程式代理」需要的本機功能：讀寫檔案、搜尋、執行指令、選擇資料夾、Godot 模式。
 # 只接受本機（localhost）連線，且每個請求都要帶啟動時產生的權杖。
+# 每個請求在自己的執行緒處理，所以長時間的指令或 Godot 檢查不會卡住其他功能。
+# -Auto：由 Claude 的遙控擴充功能在背景啟動；對話台視窗關閉超過 10 分鐘就自動結束。
+param([switch]$Auto)
 
 $ErrorActionPreference = 'Stop'
 $Here  = Split-Path -Parent $MyInvocation.MyCommand.Path
+$BuiltIn = @(Get-ChildItem function: | ForEach-Object { $_.Name })
+# 啟動紀錄：排查「點了沒反應」用
+$LogFile = Join-Path $Here '啟動紀錄.txt'
+function Log([string]$t) { try { Add-Content -LiteralPath $LogFile -Value ((Get-Date -Format 'MM/dd HH:mm:ss') + '  ' + $t) -Encoding UTF8 } catch { } }
+Log ("啟動" + $(if ($Auto) { "（由 Claude 啟動）" }) + "，PowerShell " + $PSVersionTable.PSVersion + "，語言模式 " + $ExecutionContext.SessionState.LanguageMode)
+trap { Log ("錯誤：" + $_.Exception.Message + "（第 " + $_.InvocationInfo.ScriptLineNumber + " 行）"); break }
 # 拿掉「從網路下載」的標記，避免智慧型應用程式控制擋下 Start.bat 與捷徑
 try { Get-ChildItem -LiteralPath $Here -File | Unblock-File -ErrorAction SilentlyContinue } catch { }
 $Port  = 8765
 $Url   = "http://localhost:$Port/"
 $Token = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
 $Utf8  = New-Object System.Text.UTF8Encoding($false)
+$Utf8Bom = New-Object System.Text.UTF8Encoding($true)
+$Utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
 $OnWindows = ($PSVersionTable.PSEdition -ne 'Core') -or $IsWindows
 $Shell = if ($OnWindows) { 'powershell.exe' } else { 'pwsh' }
-$Skip  = @('node_modules', '.git', '.svn', '.hg', '__pycache__', '.venv', 'venv', '.next', 'dist', 'build', '.idea', '.vs')
-$Bg    = @{}
+$Skip  = @('.godot', 'node_modules', '.git', '.svn', '.hg', '__pycache__', '.venv', 'venv', '.next', 'dist', 'build', '.idea', '.vs')
+$Bg    = [hashtable]::Synchronized(@{})
+# 各執行緒共用的狀態
+$State = [hashtable]::Synchronized(@{ Seq = 0; Tasks = [hashtable]::Synchronized(@{}); Info = $null; PageAt = [datetime]::MinValue; OpenAt = [datetime]::MinValue; Seen = [datetime]::UtcNow; GodotRunId = ''; GodotVer = [hashtable]::Synchronized(@{}); ImportSig = [hashtable]::Synchronized(@{}) })
 
 function Open-UI {
+  $State.OpenAt = [datetime]::UtcNow
   $edge = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") |
     Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
   # 用 Edge 的「應用程式模式」開成獨立視窗；沒有 Edge 就用預設瀏覽器
@@ -26,29 +40,66 @@ function Open-UI {
 # 已經在執行的話，直接開視窗就好
 try {
   $r = Invoke-WebRequest -UseBasicParsing -Uri ($Url + 'api/hello') -TimeoutSec 2
-  if ($r.StatusCode -eq 200) { Open-UI; exit }
+  if ($r.StatusCode -eq 200) { Log '伺服器已在執行，只開啟視窗'; Open-UI; exit }
 } catch { }
 
 $Listener = New-Object System.Net.HttpListener
 $Listener.Prefixes.Add($Url)
 try { $Listener.Start() } catch {
+  Log ('無法啟動伺服器：' + $_.Exception.Message)
   Write-Host "無法使用連接埠 $Port：$($_.Exception.Message)" -ForegroundColor Red
   Write-Host '可能有其他程式正在使用它。關掉其他「Gemini 對話台」視窗後再試一次。'
-  Read-Host '按 Enter 結束'
+  if (-not $Auto) { Read-Host '按 Enter 結束' }
   exit 1
 }
 
 function Send($ctx, [int]$code, $obj, [string]$type) {
   $res = $ctx.Response
   if ($obj -is [string]) { $body = $obj } else { $body = ConvertTo-Json -InputObject $obj -Depth 8 -Compress }
-  if (-not $type) { $type = 'application/json; charset=utf-8' }
   $bytes = $Utf8.GetBytes($body)
-  $res.StatusCode = $code
-  $res.ContentType = $type
-  $res.Headers['Cache-Control'] = 'no-store'
-  $res.ContentLength64 = $bytes.Length
+  if (-not ($Live -and $Live.started)) {
+    if (-not $type) { $type = 'application/json; charset=utf-8' }
+    $res.StatusCode = $code
+    $res.ContentType = $type
+    $res.Headers['Cache-Control'] = 'no-store'
+    $res.ContentLength64 = $bytes.Length
+  }
   $res.OutputStream.Write($bytes, 0, $bytes.Length)
   $res.OutputStream.Close()
+}
+
+# 長時間的工作每 2 秒送一個空白給瀏覽器：避免連線逾時，也能發現使用者按了停止（連線斷掉時寫入會失敗）
+function Beat {
+  if (-not $Live) { return }
+  $now = [datetime]::UtcNow
+  if (($now - $Live.at).TotalSeconds -lt 2) { return }
+  $Live.at = $now
+  $res = $Live.ctx.Response
+  if (-not $Live.started) {
+    $res.StatusCode = 200
+    $res.ContentType = 'application/json; charset=utf-8'
+    $res.Headers['Cache-Control'] = 'no-store'
+    $res.SendChunked = $true
+    $Live.started = $true
+  }
+  $res.OutputStream.Write([byte[]](32), 0, 1)
+  $res.OutputStream.Flush()
+}
+
+# 結束程式與它開啟的所有子程式
+function Kill-Tree($p) {
+  $ErrorActionPreference = 'Continue'
+  try { if ($OnWindows) { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } else { $p.Kill($true) } } catch { }
+}
+
+# 等程式結束；逾時回傳 $true，使用者停止時結束程式並丟出錯誤
+function Wait-Proc($p, [int]$timeout) {
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  while (-not $p.WaitForExit(200)) {
+    if ($sw.Elapsed.TotalSeconds -gt $timeout) { Kill-Tree $p; $p.WaitForExit(5000) | Out-Null; return $true }
+    try { Beat } catch { Kill-Tree $p; throw '已停止。' }
+  }
+  return $false
 }
 
 # 把相對路徑解析到工作資料夾裡；超出工作資料夾就拒絕
@@ -71,34 +122,61 @@ function Rel([string]$root, [string]$full) {
   return $full.Substring($rootFull.Length + 1).Replace('\', '/')
 }
 
-# 逐層走訪資料夾（略過 node_modules、.git 等），最多 $max 項
-function Walk([string]$dir, [bool]$filesOnly, [int]$max) {
+# 逐層走訪資料夾（略過 .godot、node_modules、.git 等），最多 $max 項。$junk = $true 時也略過 Godot 自動產生的 *.import 與 *.uid
+function Walk([string]$dir, [bool]$filesOnly, [int]$max, [bool]$junk, $skipDirs) {
+  if ($null -eq $skipDirs) { $skipDirs = $Skip }
   $out = New-Object System.Collections.Generic.List[object]
   $queue = New-Object System.Collections.Generic.Queue[string]
   $queue.Enqueue($dir)
   $truncated = $false
-  while ($queue.Count -gt 0) {
-    $d = $queue.Dequeue()
-    $items = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Sort-Object -Property @{Expression = { -not $_.PSIsContainer } }, Name)
-    foreach ($it in $items) {
-      if ($it.PSIsContainer) {
-        if ($Skip -contains $it.Name) { continue }
-        $queue.Enqueue($it.FullName)
-        if (-not $filesOnly) { $out.Add($it) }
-      } else { $out.Add($it) }
-      if ($out.Count -ge $max) { $truncated = $true; break }
+  while ($queue.Count -gt 0 -and -not $truncated) {
+    $di = New-Object System.IO.DirectoryInfo($queue.Dequeue())
+    try { $dirs = $di.GetDirectories(); $files = $di.GetFiles() } catch { continue }
+    foreach ($it in $dirs) {
+      if ($skipDirs -contains $it.Name) { continue }
+      $queue.Enqueue($it.FullName)
+      if (-not $filesOnly) { $out.Add($it); if ($out.Count -ge $max) { $truncated = $true; break } }
     }
     if ($truncated) { break }
+    foreach ($it in $files) {
+      if ($junk -and ($it.Extension -eq '.import' -or $it.Extension -eq '.uid')) { continue }
+      $out.Add($it)
+      if ($out.Count -ge $max) { $truncated = $true; break }
+    }
   }
   return @{ items = $out; truncated = $truncated }
 }
 
-function Read-Text([string]$path) {
+# 讀文字檔並記住原本的編碼，存回去時才不會把 BOM 弄丟或把 Big5 檔案變成亂碼
+function Read-File([string]$path) {
+  if ((New-Object System.IO.FileInfo($path)).Length -gt 3000000) { throw '檔案太大（超過 3 MB），請改用 search 找需要的部分。' }
   $bytes = [IO.File]::ReadAllBytes($path)
-  if ($bytes.Length -gt 3000000) { throw '檔案太大（超過 3 MB），請改用 search 找需要的部分。' }
-  $n = [Math]::Min($bytes.Length, 8000)
-  for ($i = 0; $i -lt $n; $i++) { if ($bytes[$i] -eq 0) { throw '這看起來是二進位檔，無法以文字讀取。' } }
-  return $Utf8.GetString($bytes).TrimStart([char]0xFEFF)
+  $n = $bytes.Length
+  if ($n -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { return @{ text = $Utf8.GetString($bytes, 3, $n - 3); enc = $Utf8Bom } }
+  if ($n -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) { return @{ text = [Text.Encoding]::Unicode.GetString($bytes, 2, $n - 2); enc = [Text.Encoding]::Unicode } }
+  if ([Array]::IndexOf($bytes, [byte]0, 0, [Math]::Min($n, 8000)) -ge 0) { throw '這看起來是二進位檔，無法以文字讀取。' }
+  try { return @{ text = $Utf8Strict.GetString($bytes); enc = $Utf8 } }
+  catch { return @{ text = [Text.Encoding]::Default.GetString($bytes); enc = [Text.Encoding]::Default } }
+}
+function Read-Text([string]$path) { return (Read-File $path).text }
+function Write-File([string]$path, [string]$text, $enc) {
+  # 舊編碼存不下新內容時（例如 Big5 檔加了特殊字元）改存 UTF-8
+  if (-not [string]::Equals($enc.GetString($enc.GetBytes($text)), $text, [StringComparison]::Ordinal)) { $enc = $Utf8 }
+  [IO.File]::WriteAllText($path, $text, $enc)
+}
+
+function New-Id {
+  [Threading.Monitor]::Enter($State.SyncRoot)
+  try { $State.Seq = $State.Seq + 1; return [string]$State.Seq } finally { [Threading.Monitor]::Exit($State.SyncRoot) }
+}
+
+# 指令太長會超過 Windows 命令列的長度上限，改寫成暫存的 .ps1 執行
+function Shell-Args([string]$script) {
+  $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+  if ($enc.Length -lt 30000) { return "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc" }
+  $f = Join-Path ([IO.Path]::GetTempPath()) ('gemini-harness-cmd-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.ps1')
+  [IO.File]::WriteAllText($f, $script, $Utf8Bom)
+  return "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$f`""
 }
 
 function Run-Command($b) {
@@ -106,11 +184,10 @@ function Run-Command($b) {
   $cwd = Resolve-In $b.root $b.cwd
   $prefix = '[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; $ProgressPreference=''SilentlyContinue''' + "`n"
   if ($b.background) {
-    $id = [string]($Bg.Count + 1)
+    $id = New-Id
     $log = Join-Path ([IO.Path]::GetTempPath()) ("gemini-harness-bg-" + $id + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
     $script = $prefix + "& { " + $b.command + " } *>&1 | Out-File -FilePath '" + $log.Replace("'", "''") + "' -Encoding utf8"
-    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
-    $p = Start-Process -FilePath $Shell -ArgumentList "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc" -WorkingDirectory $cwd -WindowStyle Hidden -PassThru
+    $p = Start-Process -FilePath $Shell -ArgumentList (Shell-Args $script) -WorkingDirectory $cwd -WindowStyle Hidden -PassThru
     $Bg[$id] = @{ proc = $p; log = $log }
     return @{ id = $id }
   }
@@ -118,8 +195,7 @@ function Run-Command($b) {
   if ($b.timeout_sec) { $timeout = [Math]::Min(600, [Math]::Max(5, [int]$b.timeout_sec)) }
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $Shell
-  $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($prefix + $b.command))
-  $psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand $enc"
+  $psi.Arguments = Shell-Args ($prefix + $b.command)
   $psi.WorkingDirectory = $cwd
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
@@ -132,18 +208,13 @@ function Run-Command($b) {
   $p.StandardInput.Close()
   $o = $p.StandardOutput.ReadToEndAsync()
   $e = $p.StandardError.ReadToEndAsync()
-  $timedOut = $false
-  if (-not $p.WaitForExit($timeout * 1000)) {
-    $timedOut = $true
-    if ($OnWindows) { & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null } else { $p.Kill() }
-    $p.WaitForExit(5000) | Out-Null
-  }
+  $timedOut = Wait-Proc $p $timeout
   $stdout = ''; $stderr = ''
   if ($o.Wait(5000)) { $stdout = $o.Result }
   if ($e.Wait(5000)) { $stderr = $e.Result }
   $code = -1; if ($p.HasExited) { $code = $p.ExitCode }
   # 把 PowerShell 錯誤訊息裡的 CLIXML 雜訊清掉
-  if ($stderr.StartsWith('#< CLIXML')) { $stderr = ([regex]::Matches($stderr, '<S S="Error">(.*?)</S>') | ForEach-Object { $_.Groups[1].Value.Replace('_x000D__x000A_', "`n") }) -join '' }
+  if ($stderr.StartsWith('#< CLIXML')) { $stderr = ([regex]::Matches($stderr, '<S S="Error">(.*?)</S>') | ForEach-Object { [Net.WebUtility]::HtmlDecode($_.Groups[1].Value.Replace('_x000D__x000A_', "`n").Replace('_x001B_', '')) }) -join '' }
   return @{ stdout = $stdout; stderr = $stderr; exit_code = $code; timed_out = $timedOut }
 }
 
@@ -151,10 +222,11 @@ function Run-Command($b) {
 # 給模型用的 Godot 工具：偵測執行檔、檢查專案錯誤、執行遊戲。只支援 Godot 4。
 
 # 用來一次載入專案裡所有 .gd 與 .tscn 的檢查腳本（放在暫存資料夾，不會寫進專案）
+# 要寫在 _initialize 而不是 _init：_init 執行時專案的自動載入（autoload）還沒註冊，會把正常的腳本誤判成錯誤
 $GodotChecker = @'
 extends SceneTree
 
-func _init() -> void:
+func _initialize() -> void:
 	var files: Array[String] = []
 	_walk("res://", files)
 	var bad := 0
@@ -185,7 +257,6 @@ func _walk(dir: String, out: Array[String]) -> void:
 		n = d.get_next()
 	d.list_dir_end()
 '@
-$GodotRunId = ''
 
 function Q([string]$s) { return '"' + $s.Replace('"', '\"') + '"' }
 
@@ -206,12 +277,7 @@ function Run-Exe([string]$exe, [string[]]$argv, [string]$cwd, [int]$timeout) {
   $p.StandardInput.Close()
   $o = $p.StandardOutput.ReadToEndAsync()
   $e = $p.StandardError.ReadToEndAsync()
-  $timedOut = $false
-  if (-not $p.WaitForExit($timeout * 1000)) {
-    $timedOut = $true
-    & taskkill.exe /T /F /PID $p.Id 2>$null | Out-Null
-    $p.WaitForExit(5000) | Out-Null
-  }
+  $timedOut = Wait-Proc $p $timeout
   $out = ''
   if ($o.Wait(5000)) { $out += $o.Result }
   if ($e.Wait(5000)) { if ($e.Result) { $out += "`n" + $e.Result } }
@@ -221,11 +287,14 @@ function Run-Exe([string]$exe, [string[]]$argv, [string]$cwd, [int]$timeout) {
 }
 
 function Godot-Version([string]$exe) {
+  # 同一個執行檔只問一次版本
+  $key = $exe.ToLowerInvariant() + '|' + [IO.File]::GetLastWriteTimeUtc($exe).Ticks
+  if ($State.GodotVer[$key]) { return $State.GodotVer[$key] }
   try {
     $r = Run-Exe $exe @('--headless', '--version') ([IO.Path]::GetDirectoryName($exe)) 15
     $m = [regex]::Match($r.output, '(\d+)\.(\d+)(\.\d+)?\.[A-Za-z0-9_.\-]+')
-    if ($m.Success) { return $m.Value }
-  } catch { }
+    if ($m.Success) { $State.GodotVer[$key] = $m.Value; return $m.Value }
+  } catch { if ("$_" -match '已停止') { throw } }
   return ''
 }
 
@@ -319,6 +388,23 @@ function Res-Path([string]$root, [string]$p) {
   return 'res://' + (Rel $root $full)
 }
 
+# 會影響匯入的東西有沒有變：檔案清單、圖片音效等資源的修改時間、腳本裡的 class_name 等宣告。
+# 只改 .gd 內文或 .tscn 時不必重新匯入，每次檢查可以省下好幾秒
+function Import-Sig([string]$root) {
+  $sb = New-Object System.Text.StringBuilder
+  $w = Walk $root $true 20000 $true @('.godot', '.git')
+  if ($w.truncated) { return '' }
+  foreach ($f in $w.items) {
+    [void]$sb.Append($f.FullName)
+    if ($f.Extension -eq '.gd') {
+      try { foreach ($m in [regex]::Matches([IO.File]::ReadAllText($f.FullName), '(?m)^\s*(class_name|extends|@tool|@icon|@abstract).*$')) { [void]$sb.Append('|').Append($m.Value.Trim()) } } catch { return '' }
+    } elseif (@('.tscn', '.md', '.txt', '.log') -notcontains $f.Extension) { [void]$sb.Append('|').Append($f.LastWriteTimeUtc.Ticks).Append('|').Append($f.Length) }
+    [void]$sb.Append("`n")
+  }
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { return [BitConverter]::ToString($sha.ComputeHash($Utf8.GetBytes($sb.ToString()))) } finally { $sha.Dispose() }
+}
+
 function Godot-Check($b) {
   $exe = Godot-Exe $b.exe
   $root = Resolve-In $b.root '.'
@@ -330,12 +416,17 @@ function Godot-Check($b) {
   if ($major -ne 0 -and $major -lt 4) { throw "這是 Godot $ver，Godot 模式只支援 Godot 4。" }
   $log = ''; $chk = ''; $stages = [ordered]@{}
 
-  # 1. 匯入資源並更新 class_name 清單（沒有變動時只需要幾秒），否則新加的類別與圖片會找不到
-  if ($true) {
+  # 1. 匯入資源並更新 class_name 清單，否則新加的類別與圖片會找不到
+  $sigKey = $exe + '|' + $root
+  $sig = Import-Sig $root
+  if ($sig -and $State.ImportSig[$sigKey] -eq $sig -and [IO.Directory]::Exists((Join-Path $root '.godot'))) {
+    $stages.import = @{ skipped = '資源沒有變動，略過匯入' }
+  } else {
     if ($major -eq 4 -and $minor -lt 3) { $a = @('--headless', '--path', $groot, '--editor', '--quit') } else { $a = @('--headless', '--path', $groot, '--import') }
     $r = Run-Exe $exe $a $root 240
     $log += "===== 匯入資源 =====`n" + $r.output + "`n"
     $stages.import = @{ exit_code = $r.exit_code; timed_out = $r.timed_out }
+    if ($r.exit_code -eq 0 -and -not $r.timed_out) { $State.ImportSig[$sigKey] = Import-Sig $root } else { $State.ImportSig.Remove($sigKey) }
   }
 
   # 2. 載入所有腳本與場景，找出語法錯誤與壞掉的場景
@@ -390,8 +481,9 @@ function Godot-Run($b) {
   $root = Resolve-In $b.root '.'
   if (-not [IO.File]::Exists((Join-Path $root 'project.godot'))) { throw '工作資料夾裡沒有 project.godot，這不是 Godot 專案的根目錄。' }
   # 一次只開一個遊戲視窗：先關掉上一次開的
-  if ($GodotRunId -and $Bg[$GodotRunId] -and -not $Bg[$GodotRunId].proc.HasExited) {
-    & taskkill.exe /T /F /PID $Bg[$GodotRunId].proc.Id 2>$null | Out-Null
+  $last = $State.GodotRunId
+  if ($last -and $Bg[$last] -and -not $Bg[$last].proc.HasExited) {
+    Kill-Tree $Bg[$last].proc
     Start-Sleep -Milliseconds 300
   }
   $groot = $root.Replace('\', '/')
@@ -399,7 +491,7 @@ function Godot-Run($b) {
   if ($b.editor) { $a = @('--editor', '--path', $groot) }
   $scene = Res-Path $root $b.scene
   if ($scene -and -not $b.editor) { $a += $scene }
-  $id = [string]($Bg.Count + 1)
+  $id = New-Id
   $log = Join-Path ([IO.Path]::GetTempPath()) ("gemini-harness-godot-" + $id + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.log')
   [IO.File]::WriteAllText($log, '', $Utf8)
   # 用 cmd 轉向輸出到記錄檔；遊戲視窗照常顯示
@@ -412,7 +504,7 @@ function Godot-Run($b) {
   $psi.CreateNoWindow = $true
   $p = [System.Diagnostics.Process]::Start($psi)
   $Bg[$id] = @{ proc = $p; log = $log }
-  $script:GodotRunId = $id
+  $State.GodotRunId = $id
   Start-Sleep -Seconds 4
   $text = ''
   try {
@@ -421,6 +513,30 @@ function Godot-Run($b) {
   } catch { }
   $iss = Godot-Issues $text
   return @{ id = $id; running = (-not $p.HasExited); exit_code = $(if ($p.HasExited) { $p.ExitCode } else { $null }); output = $text; errors = $iss.errors; error_count = $iss.error_count }
+}
+
+function Page-Alive { return (([datetime]::UtcNow - $State.PageAt).TotalSeconds -lt 12) }
+# 對話台視窗沒開就幫忙開；剛開過的 25 秒內不重複開
+function Ensure-UI { if (-not (Page-Alive) -and ([datetime]::UtcNow - $State.OpenAt).TotalSeconds -gt 25) { Open-UI } }
+function Task-View($t, [bool]$full) {
+  $st = $t.status
+  # 執行任務的視窗超過 90 秒沒有消息：視窗多半被關掉了
+  if ($st -eq 'running' -and ([datetime]::UtcNow - $t.at).TotalSeconds -gt 90) { $st = 'lost' }
+  $v = @{ id = $t.id; status = $st; title = $t.req.title; page = (Page-Alive) }
+  if ($full) { $v.snap = $t.snap; $v.info = $State.Info }
+  return $v
+}
+
+# 每個請求的進入點：錯誤一律以 JSON 回報
+function Serve($ctx) {
+  $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+  $Live = $null
+  if (@('/api/run', '/api/godot-check', '/api/search') -contains $ctx.Request.Url.AbsolutePath) { $Live = @{ ctx = $ctx; at = [datetime]::UtcNow; started = $false } }
+  try { Handle $ctx }
+  catch {
+    $msg = $_.Exception.Message
+    try { Send $ctx 400 @{ error = $msg } } catch { try { $ctx.Response.Abort() } catch { } }
+  }
 }
 
 function Handle($ctx) {
@@ -456,6 +572,7 @@ function Handle($ctx) {
   $sr = New-Object System.IO.StreamReader($req.InputStream, $Utf8)
   $raw = $sr.ReadToEnd(); $sr.Close()
   if ($raw) { $b = ConvertFrom-Json $raw } else { $b = New-Object psobject }
+  $State.Seen = [datetime]::UtcNow
 
   switch ($path) {
     '/api/ping' { Send $ctx 200 @{ ok = $true; home = $env:USERPROFILE } }
@@ -480,14 +597,14 @@ function Handle($ctx) {
     '/api/list' {
       $full = Resolve-In $b.root $b.path
       if (-not [IO.Directory]::Exists($full)) { throw "找不到資料夾：$($b.path)" }
-      $entries = @()
+      $entries = New-Object System.Collections.Generic.List[object]
       if ($b.recursive) {
-        $w = Walk $full $false 800
-        foreach ($it in $w.items) { $t = 'file'; if ($it.PSIsContainer) { $t = 'dir' }; $entries += @{ name = (Rel $b.root $it.FullName); type = $t } }
+        $w = Walk $full $false 800 ([bool]$b.godot)
+        foreach ($it in $w.items) { $t = 'file'; if ($it -is [IO.DirectoryInfo]) { $t = 'dir' }; $entries.Add(@{ name = (Rel $b.root $it.FullName); type = $t }) }
         Send $ctx 200 @{ entries = $entries; truncated = $w.truncated }
       } else {
         $items = @(Get-ChildItem -LiteralPath $full -Force -ErrorAction SilentlyContinue | Sort-Object -Property @{Expression = { -not $_.PSIsContainer } }, Name | Select-Object -First 500)
-        foreach ($it in $items) { $t = 'file'; if ($it.PSIsContainer) { $t = 'dir' }; $entries += @{ name = (Rel $b.root $it.FullName); type = $t } }
+        foreach ($it in $items) { $t = 'file'; if ($it.PSIsContainer) { $t = 'dir' }; $entries.Add(@{ name = (Rel $b.root $it.FullName); type = $t }) }
         Send $ctx 200 @{ entries = $entries; truncated = ($items.Count -ge 500) }
       }
     }
@@ -511,58 +628,71 @@ function Handle($ctx) {
       $dir = [IO.Path]::GetDirectoryName($full)
       if (-not [IO.Directory]::Exists($dir)) { [IO.Directory]::CreateDirectory($dir) | Out-Null }
       $content = [string]$b.content
-      [IO.File]::WriteAllText($full, $content, $Utf8)
+      $enc = $Utf8
+      if (-not $created) { try { if ((Read-File $full).enc -eq $Utf8Bom) { $enc = $Utf8Bom } } catch { } }   # 原本有 BOM 的檔案（例如含中文的 .ps1）要保留
+      [IO.File]::WriteAllText($full, $content, $enc)
       Send $ctx 200 @{ ok = $true; created = $created; bytes = $Utf8.GetByteCount($content) }
     }
     '/api/edit' {
       $full = Resolve-In $b.root $b.path
       if (-not [IO.File]::Exists($full)) { throw "找不到檔案：$($b.path)" }
-      $text = Read-Text $full
+      $src = Read-File $full
+      $text = $src.text
       $old = [string]$b.old_text; $new = [string]$b.new_text
       if (-not $old) { throw 'old_text 不能是空的。' }
-      # 檔案用 CRLF 換行時，把模型給的 LF 轉成 CRLF 再比對
-      if ($text.IndexOf($old, [StringComparison]::Ordinal) -lt 0 -and $text.Contains("`r`n")) { $old = $old.Replace("`r`n", "`n").Replace("`n", "`r`n"); $new = $new.Replace("`r`n", "`n").Replace("`n", "`r`n") }
+      # 檔案用 CRLF 換行時，把模型給的 LF 轉成 CRLF 再比對與寫入，避免同一個檔案混用兩種換行
+      if ($text.Contains("`r`n")) { $old = $old.Replace("`r`n", "`n").Replace("`n", "`r`n"); $new = $new.Replace("`r`n", "`n").Replace("`n", "`r`n") }
       $count = 0; $i = 0
       while (($i = $text.IndexOf($old, $i, [StringComparison]::Ordinal)) -ge 0) { $count++; $i += $old.Length }
       if ($count -eq 0) { throw '在檔案中找不到 old_text，請先用 read_file 確認目前內容（空白與縮排要完全一致）。' }
       if ($count -gt 1 -and -not $b.replace_all) { throw "old_text 在檔案中出現 $count 次，請加入更多前後文讓它唯一，或設定 replace_all。" }
       if ($b.replace_all) { $text = $text.Replace($old, $new) }
       else { $j = $text.IndexOf($old, [StringComparison]::Ordinal); $text = $text.Substring(0, $j) + $new + $text.Substring($j + $old.Length) }
-      [IO.File]::WriteAllText($full, $text, $Utf8)
+      Write-File $full $text $src.enc
       $n = 1; if ($b.replace_all) { $n = $count }
       Send $ctx 200 @{ ok = $true; replacements = $n }
     }
     '/api/search' {
       $full = Resolve-In $b.root $b.path
-      try { $rx = New-Object System.Text.RegularExpressions.Regex($b.pattern, 'IgnoreCase') }
-      catch { $rx = New-Object System.Text.RegularExpressions.Regex([regex]::Escape($b.pattern), 'IgnoreCase') }
+      $slow = [TimeSpan]::FromSeconds(2)   # 避免寫壞的樣式卡住
+      $pt = [string]$b.pattern
+      try { $rx = New-Object System.Text.RegularExpressions.Regex($pt, 'IgnoreCase', $slow) }
+      catch { $pt = [regex]::Escape($pt); $rx = New-Object System.Text.RegularExpressions.Regex($pt, 'IgnoreCase', $slow) }
+      # 先用整份內容快速判斷有沒有符合，沒有的檔案不必逐行檢查
+      $quick = $null
+      if ($pt -notmatch '\\[AzZG]') { $quick = New-Object System.Text.RegularExpressions.Regex($pt, 'IgnoreCase, Multiline', $slow) }
       $files = @()
-      if ([IO.File]::Exists($full)) { $files = @(Get-Item -LiteralPath $full) } else { $files = @((Walk $full $true 5000).items) }
+      if ([IO.File]::Exists($full)) { $files = @(New-Object System.IO.FileInfo($full)) } else { $files = (Walk $full $true 5000 ([bool]$b.godot)).items }
       $hits = New-Object System.Collections.Generic.List[string]
       $truncated = $false
       foreach ($f in $files) {
+        Beat
         if ($b.include -and -not ($f.Name -like $b.include)) { continue }
         if ($f.Length -gt 1500000) { continue }
-        try { $text = Read-Text $f.FullName } catch { continue }
-        $ln = 0
-        foreach ($line in ($text -split "`r?`n")) {
-          $ln++
-          if ($rx.IsMatch($line)) {
-            $t = $line.Trim(); if ($t.Length -gt 220) { $t = $t.Substring(0, 220) + '…' }
-            $hits.Add((Rel $b.root $f.FullName) + ':' + $ln + ': ' + $t)
-            if ($hits.Count -ge 200) { $truncated = $true; break }
+        try { $text = (Read-Text $f.FullName).Replace("`r`n", "`n") } catch { continue }
+        try {
+          if ($quick -and -not $quick.IsMatch($text)) { continue }
+          $ln = 0
+          foreach ($line in $text.Split("`n")) {
+            $ln++
+            if ($rx.IsMatch($line)) {
+              $t = $line.Trim(); if ($t.Length -gt 220) { $t = $t.Substring(0, 220) + '…' }
+              $hits.Add((Rel $b.root $f.FullName) + ':' + $ln + ': ' + $t)
+              if ($hits.Count -ge 200) { $truncated = $true; break }
+            }
           }
-        }
+        } catch [System.Text.RegularExpressions.RegexMatchTimeoutException] { throw '這個搜尋樣式太複雜，請換簡單一點的寫法。' }
         if ($truncated) { break }
       }
-      Send $ctx 200 @{ matches = @($hits); truncated = $truncated }
+      Send $ctx 200 @{ matches = $hits.ToArray(); truncated = $truncated }
     }
     '/api/find' {
       $full = Resolve-In $b.root $b.path
       $pat = [string]$b.pattern
-      $out = @(); $w = Walk $full $true 20000
-      foreach ($f in $w.items) { if ($f.Name -like $pat -or (Rel $b.root $f.FullName) -like $pat) { $out += (Rel $b.root $f.FullName); if ($out.Count -ge 300) { break } } }
-      Send $ctx 200 @{ files = $out; truncated = ($out.Count -ge 300) }
+      $out = New-Object System.Collections.Generic.List[string]
+      $w = Walk $full $true 20000 ([bool]$b.godot)
+      foreach ($f in $w.items) { $r = Rel $b.root $f.FullName; if ($f.Name -like $pat -or $r -like $pat) { $out.Add($r); if ($out.Count -ge 300) { break } } }
+      Send $ctx 200 @{ files = $out.ToArray(); truncated = ($out.Count -ge 300) }
     }
     '/api/run' { Send $ctx 200 (Run-Command $b) }
     '/api/godot-find' { Send $ctx 200 @{ found = @(Find-Godot) } }
@@ -572,7 +702,7 @@ function Handle($ctx) {
       $t = $Bg[[string]$b.id]
       if (-not $t) { throw "找不到背景工作 $($b.id)。" }
       if ($b.action -eq 'stop' -and -not $t.proc.HasExited) {
-        if ($OnWindows) { & taskkill.exe /T /F /PID $t.proc.Id 2>$null | Out-Null } else { $t.proc.Kill() }
+        Kill-Tree $t.proc
         Start-Sleep -Milliseconds 300
       }
       $text = ''
@@ -582,6 +712,63 @@ function Handle($ctx) {
         if ($text.Length -gt 20000) { $text = '…' + $text.Substring($text.Length - 20000) }
       }
       Send $ctx 200 @{ running = (-not $t.proc.HasExited); output = $text }
+    }
+    # ----- Claude 指派任務：擴充功能排入任務，對話台視窗領取並回報 -----
+    '/api/state' {
+      if ($b.open) { Ensure-UI }
+      $list = @($State.Tasks.Values | Sort-Object -Property @{ Expression = { $_.seq }; Descending = $true } | Select-Object -First 8 | ForEach-Object { Task-View $_ $false })
+      Send $ctx 200 @{ page = (Page-Alive); info = $State.Info; tasks = $list }
+    }
+    '/api/task-new' {
+      if (-not $b.prompt) { throw '沒有任務內容。' }
+      if (-not $b.chat_id -and -not ($b.root -and [IO.Directory]::Exists([string]$b.root))) { throw "工作資料夾不存在：$($b.root)" }
+      foreach ($old in @($State.Tasks.Values | Sort-Object -Property @{ Expression = { $_.seq }; Descending = $true } | Select-Object -Skip 19)) { if ($old.status -ne 'running' -and $old.status -ne 'queued') { $State.Tasks.Remove($old.id) } }
+      $seq = [int](New-Id)
+      $id = 'T' + $seq + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6)
+      $State.Tasks[$id] = [hashtable]::Synchronized(@{ id = $id; seq = $seq; status = 'queued'; req = $b; snap = $null; page = ''; at = [datetime]::UtcNow; stop = $false })
+      Ensure-UI
+      Send $ctx 200 @{ id = $id }
+    }
+    '/api/task-get' {
+      $t = $State.Tasks[[string]$b.id]
+      if (-not $t) { throw "找不到任務 $($b.id)（伺服器可能重新啟動過）。" }
+      if ($t.status -eq 'queued') { Ensure-UI }
+      Send $ctx 200 (Task-View $t $true)
+    }
+    '/api/task-stop' {
+      $t = $State.Tasks[[string]$b.id]
+      if (-not $t) { throw "找不到任務 $($b.id)。" }
+      if ($t.status -eq 'queued') { $t.status = 'stopped' } else { $t.stop = $true }
+      Send $ctx 200 @{ ok = $true }
+    }
+    '/api/task-poll' {
+      $State.PageAt = [datetime]::UtcNow
+      if ($b.info) { $State.Info = $b.info }
+      $ans = @{ ok = $true; need_info = ($null -eq $State.Info) }
+      [Threading.Monitor]::Enter($State.Tasks.SyncRoot)
+      try {
+        foreach ($t in @($State.Tasks.Values)) {
+          if ($t.status -ne 'running' -or $t.page -ne $b.page) { continue }
+          if ($t.id -eq $b.running) { $t.at = [datetime]::UtcNow; if ($t.stop) { $ans.stop = $t.id } }
+          elseif (([datetime]::UtcNow - $t.at).TotalSeconds -gt 15) { $t.status = 'lost' }
+        }
+        if (-not $b.busy -and $State.Info -and $State.Info.enabled -and $State.Info.has_key) {
+          $next = $State.Tasks.Values | Where-Object { $_.status -eq 'queued' } | Sort-Object -Property @{ Expression = { $_.seq } } | Select-Object -First 1
+          if ($next) {
+            $next.status = 'running'; $next.page = [string]$b.page; $next.at = [datetime]::UtcNow
+            $q = $next.req
+            $ans.task = @{ id = $next.id; prompt = $q.prompt; root = $q.root; title = $q.title; model = $q.model; think = $q.think; max_steps = $q.max_steps; godot = $q.godot; chat_id = $q.chat_id }
+          }
+        }
+      } finally { [Threading.Monitor]::Exit($State.Tasks.SyncRoot) }
+      Send $ctx 200 $ans
+    }
+    '/api/task-update' {
+      $t = $State.Tasks[[string]$b.snap.id]
+      if (-not $t) { throw '找不到任務。' }
+      $t.snap = $b.snap; $t.at = [datetime]::UtcNow
+      if (@('done', 'error', 'stopped', 'limit') -contains $b.snap.status) { $t.status = $b.snap.status }
+      Send $ctx 200 @{ ok = $true }
     }
     default { Send $ctx 404 @{ error = '找不到這個功能。' } }
   }
@@ -593,17 +780,44 @@ Write-Host '  Gemini 對話台（Windows 本機版）已啟動' -ForegroundColor
 Write-Host "  網址：$Url"
 Write-Host '  關閉這個視窗就會停止。程式代理執行的指令會記錄在下方。'
 Write-Host ''
+Log '伺服器已啟動'
 Open-UI
 
-while ($Listener.IsListening) {
-  $ctx = $Listener.GetContext()
-  try {
-    if ($ctx.Request.Url.AbsolutePath -eq '/api/run') { Write-Host ('  > ' + (Get-Date -Format 'HH:mm:ss') + '  執行指令') -ForegroundColor DarkGray }
-    if ($ctx.Request.Url.AbsolutePath -eq '/api/godot-check') { Write-Host ('  > ' + (Get-Date -Format 'HH:mm:ss') + '  Godot 檢查專案') -ForegroundColor DarkGray }
-    if ($ctx.Request.Url.AbsolutePath -eq '/api/godot-run') { Write-Host ('  > ' + (Get-Date -Format 'HH:mm:ss') + '  Godot 執行遊戲') -ForegroundColor DarkGray }
-    Handle $ctx
-  } catch {
-    $msg = $_.Exception.Message
-    try { Send $ctx 400 @{ error = $msg } } catch { }
-  }
+# 清掉 7 天前留下的暫存記錄
+try { Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'gemini-harness-*' -File | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } | Remove-Item -Force -ErrorAction SilentlyContinue } catch { }
+
+# 建立執行緒池，把上面定義的函式與共用變數帶進去
+$iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+foreach ($f in @(Get-ChildItem function: | Where-Object { $BuiltIn -notcontains $_.Name })) {
+  $iss.Commands.Add((New-Object System.Management.Automation.Runspaces.SessionStateFunctionEntry($f.Name, $f.Definition)))
 }
+foreach ($n in @('Here', 'Port', 'Url', 'Token', 'Utf8', 'Utf8Bom', 'Utf8Strict', 'OnWindows', 'Shell', 'Skip', 'Bg', 'State', 'GodotChecker', 'LogFile')) {
+  $iss.Variables.Add((New-Object System.Management.Automation.Runspaces.SessionStateVariableEntry($n, (Get-Variable -Name $n -ValueOnly), '')))
+}
+$Pool = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(1, 8, $iss, $Host)
+if ($OnWindows) { $Pool.ApartmentState = [System.Threading.ApartmentState]::STA }   # 選擇資料夾的視窗需要 STA
+$Pool.Open()
+
+$Notes = @{ '/api/run' = '執行指令'; '/api/godot-check' = 'Godot 檢查專案'; '/api/godot-run' = 'Godot 執行遊戲'; '/api/task-new' = 'Claude 指派任務' }
+$Working = New-Object System.Collections.Generic.List[object]
+$Next = $Listener.GetContextAsync()
+while ($Listener.IsListening) {
+  $got = $false
+  try { $got = $Next.Wait(500) } catch { $Next = $Listener.GetContextAsync(); continue }
+  if ($got) {
+    $ctx = $Next.Result
+    $Next = $Listener.GetContextAsync()
+    $note = $Notes[$ctx.Request.Url.AbsolutePath]
+    if ($note) { Write-Host ('  > ' + (Get-Date -Format 'HH:mm:ss') + '  ' + $note) -ForegroundColor DarkGray }
+    $ps = [System.Management.Automation.PowerShell]::Create()
+    $ps.RunspacePool = $Pool
+    [void]$ps.AddCommand('Serve').AddArgument($ctx)
+    $Working.Add(@{ ps = $ps; wait = $ps.BeginInvoke() })
+  }
+  for ($i = $Working.Count - 1; $i -ge 0; $i--) {
+    $w = $Working[$i]
+    if ($w.wait.IsCompleted) { try { [void]$w.ps.EndInvoke($w.wait) } catch { }; $w.ps.Dispose(); $Working.RemoveAt($i) }
+  }
+  if ($Auto -and $Working.Count -eq 0 -and ([datetime]::UtcNow - $State.Seen).TotalMinutes -gt 10) { Log '閒置超過 10 分鐘，自動結束'; break }
+}
+$Listener.Stop()

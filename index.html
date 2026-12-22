@@ -482,6 +482,12 @@ footer{padding:0 16px calc(8px + env(safe-area-inset-bottom))}
         <small>需要圖解時，請模型畫成 SVG 並直接顯示成圖（訊號流程圖、方塊圖、電路、流程圖等），取代用文字符號拼的圖。</small></div>
       <div class="f"><div class="row"><input type="checkbox" id="lenient"><label for="lenient">放寬安全過濾</label></div>
         <small>把可調整的安全過濾設為關閉，減少回覆被擋下而變成空白。Google 固定的禁止內容規則不受影響。</small></div>
+      <div class="f" id="claudeField" hidden><div class="row"><input type="checkbox" id="claudeTasks"><label for="claudeTasks">讓 Claude 指派任務給程式代理</label></div>
+        <small>搭配 Claude 桌面版的「Gemini 對話台遙控」擴充功能。Claude 指派的任務會用這裡的金鑰、模型與「核准方式」執行；需要核准的操作仍然只有你能在這個視窗按允許。</small></div>
+      <div class="f"><div class="row"><input type="checkbox" id="compactHistory"><label for="compactHistory">程式代理：壓縮舊歷史（省 token）</label></div>
+        <small>送出新指令時，把前幾輪的檔案內容與指令輸出換成簡短摘要再送給模型（對話紀錄本身不變），模型需要時會自己重新讀檔。遇到奇怪的錯誤可以先關掉試試。</small></div>
+      <div class="f"><label for="agentMaxSteps">程式代理：單次任務最多步數</label><input type="text" inputmode="numeric" id="agentMaxSteps" placeholder="0">
+        <small>0 是不限。想控制花費可以填數字，例如 60；到了會停下來，輸入「繼續」可以接著做。不限時，代理連續 6 次重複同一個動作也會自動停下。</small></div>
       <div class="f"><div class="row"><input type="checkbox" id="noEmoji"><label for="noEmoji">回覆不使用 emoji</label></div>
         <small>會請模型不要用 emoji；模型仍然用了的話，顯示時也會自動去掉（程式碼內不受影響）。</small></div>
       <div class="f"><label for="system">個人指示</label>
@@ -494,7 +500,7 @@ footer{padding:0 16px calc(8px + env(safe-area-inset-bottom))}
         <small>部分模型不支援，出現錯誤時請關閉。</small></div>
       <div class="f"><label for="fx">費用換算匯率（1 美元兌新台幣）</label>
         <input id="fx" type="text" inputmode="decimal" style="max-width:160px">
-        <small>估價依 Gemini API 公開牌價計算，不含快取折扣、Google 搜尋費用與免費額度，實際金額以帳單為準。</small></div>
+        <small>估價依 Gemini API 公開牌價計算，快取命中的部分以 1 折計；不含 Google 搜尋費用與免費額度，實際金額以帳單為準。</small></div>
       <div class="f"><div class="row"><input type="checkbox" id="enterSend"><label for="enterSend">按 Enter 送出（Shift + Enter 換行）</label></div>
         <small>接實體鍵盤時：⌘ + Enter 送出、⌘ + Shift + O 新對話、⌘ + K 搜尋對話、Esc 停止回覆、輸入框空白時按 ↑ 編輯上一則提問。</small></div>
       <div class="f"><label for="font">回覆字體</label>
@@ -505,6 +511,7 @@ footer{padding:0 16px calc(8px + env(safe-area-inset-bottom))}
       <div class="f"><span class="lab">資料</span>
         <div class="row"><button class="btn" id="exportBtn">匯出對話</button><button class="btn" id="importBtn">匯入對話</button><input type="file" id="importFile" accept=".json,application/json" hidden><button class="btn danger" id="clearAll">清除所有對話</button></div>
         <small>對話存在這個瀏覽器裡。Safari 可能清除久未開啟網站的資料，重要對話請定期匯出。</small></div>
+      <small id="ver" style="color:var(--muted);text-align:center"></small>
     </div>
   </div>
 </div>
@@ -538,6 +545,7 @@ const FALLBACK_MODELS = [
   {id:'gemini-4-argon', name:'Gemini 4 Argon'},
   {id:'gemini-4-carbon', name:'Gemini 4 Carbon'},
   {id:'gemini-4-neon', name:'Gemini 4 Neon'},
+  {id:'gemini-helium', name:'Gemini Helium（氦）'},
   {id:'gemini-4-hydrogen', name:'Gemini 4 Hydrogen'},
   {id:'gemini-3.8-flash', name:'Gemini 3.8 Flash'},
   {id:'gemini-3.6-flash', name:'Gemini 3.6 Flash'},
@@ -551,11 +559,12 @@ const FALLBACK_MODELS = [
   {id:'gemma-4-31b-it', name:'Gemma 4 31B'},
   {id:'gemma-4-26b-a4b-it', name:'Gemma 4 26B'}
 ];
-const LIST_VER = 4;
+const LIST_VER = 5;
+const VERSION = '1.27.0';
 /* 只留文字對話模型；語音、Live、影像、嵌入、代理等一律排除 */
 const NOT_CHAT = /(embedding|image|banana|tts|live|audio|aqa|robotics|computer-use|transcribe|translate|omni|lyria|veo|imagen|research|antigravity|decision|learnlm|-latest$|-\d{3}$|-\d{2}-\d{4}$|^gemini-[12]\.[05]-.*exp|^gemini-2\.0|^gemini-1)/;
 const isChat = id => (/^gemini-/.test(id) || /^gemma-4/.test(id)) && !NOT_CHAT.test(id);
-const rank = id => /^gemma/.test(id) ? -1 : parseFloat((id.match(/^gemini-(\d+(?:\.\d+)?)/) || [0, 0])[1]);
+const rank = id => /^gemma/.test(id) ? -1 : /^gemini-helium/.test(id) ? 4 : parseFloat((id.match(/^gemini-(\d+(?:\.\d+)?)/) || [0, 0])[1]);
 
 /* ---------- 儲存 ---------- */
 const LS = {
@@ -563,7 +572,7 @@ const LS = {
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
 };
 const S = Object.assign({ key1:'', key2:'', model:'gemini-3.8-flash', customModel:'', system:'', useTemp:false, temp:1,
-  search:false, font:'claude', thoughts:false, think:{}, gems:null, gem:'', noEmoji:true, lenient:true, diagrams:true, gameMode:false, gameLean:false, gameThink:{}, agentRoot:'', agentMode:'ask', agentGodot:false, godotExe:'', gameModels:{ planner:'gemini-4-carbon', builder:'gemini-4-hydrogen', evaluator:'gemini-3.8-flash' }, gameRounds:2, memory:null, useMemory:true, imgMode:false, imgModel:'gemini-3.1-flash-image', aspect:'', provider:'studio', fx:32.4, vkey:'', vproject:'', vlocation:'global', vmodels:null, modelBy:{}, enterSend:true, theme:'auto', models:FALLBACK_MODELS, modelsAt:0, sideOpen:true, last:'' }, LS.get('gh.settings', {}));
+  search:false, font:'claude', thoughts:false, think:{}, gems:null, gem:'', noEmoji:true, lenient:true, diagrams:true, gameMode:false, gameLean:false, gameThink:{}, agentRoot:'', agentMode:'ask', agentGodot:false, godotExe:'', compactHistory:true, agentMaxSteps:0, claudeTasks:true, gameModels:{ planner:'gemini-4-carbon', builder:'gemini-4-hydrogen', evaluator:'gemini-3.8-flash' }, gameRounds:2, memory:null, useMemory:true, imgMode:false, imgModel:'gemini-3.1-flash-image', aspect:'', provider:'studio', fx:32.4, vkey:'', vproject:'', vlocation:'global', vmodels:null, modelBy:{}, enterSend:true, theme:'auto', models:FALLBACK_MODELS, modelsAt:0, sideOpen:true, last:'' }, LS.get('gh.settings', {}));
 if (S.listVer !== LIST_VER) { S.listVer = LIST_VER; S.models = FALLBACK_MODELS; S.modelsAt = 0; if (!FALLBACK_MODELS.some(m => m.id === S.model) && S.model !== S.customModel) S.model = 'gemini-3.8-flash'; }
 const saveS = () => LS.set('gh.settings', S);
 saveS();
@@ -617,13 +626,24 @@ let agentNew = false;    // 已按「程式代理」但還沒送出第一則
 let studioNew = false;   // 已按「遊戲工作室」但還沒送出第一則
 let chats = [];          // 全部對話
 let cur = null;          // 目前對話（null = 尚未建立的新對話）
-let busy = null;         // { ctrl, msg }
+let busy = null;         // 正在接收模型回覆：{ ctrl, msg, chat }
+let job = null;          // 多步驟工作（程式代理、遊戲工作室）：{ chat, ctrl, kind, task }；工具執行期間 busy 是 null，要靠它判斷是否忙碌
+const active = () => job || busy;
+const activeChat = () => job ? job.chat : busy ? busy.chat : null;
+function stopAll() { gameAbort = true; agentStop(); if (busy) busy.ctrl.abort(); if (job) job.ctrl.abort(); }
 let pending = [];        // 待送出的附件
 let editing = null;      // 正在編輯的訊息 id
 let stick = true;        // 是否黏在底部
 const els = new Map();   // 訊息 id → 元素
 
-const persist = c => { c.updated = Date.now(); const copy = JSON.parse(JSON.stringify(c)); copy.messages.forEach(m => delete m.streaming); return DB.put(copy); };
+let saveWarned = false;
+const persist = async c => {
+  if (c.deleted) return;          // 執行中被刪掉的對話不要再寫回去
+  c.updated = Date.now();
+  // IndexedDB 存檔時本來就會複製一份，這裡只需要拿掉暫時的欄位
+  const ok = await DB.put(Object.assign({}, c, { messages: c.messages.map(m => { if (!m.streaming) return m; const n = Object.assign({}, m); delete n.streaming; return n; }) }));
+  if (ok === null && !saveWarned) { saveWarned = true; toast('對話存不進瀏覽器（空間可能滿了），請先到設定匯出對話'); }
+};
 
 /* ---------- Markdown / 數學式 ---------- */
 if (window.DOMPurify) DOMPurify.addHook('afterSanitizeAttributes', n => { if (n.tagName === 'A') { n.setAttribute('target', '_blank'); n.setAttribute('rel', 'noopener noreferrer'); } });
@@ -746,13 +766,13 @@ function renderList() {
   const box = $('#chatList'); box.innerHTML = '';
   const q = $('#search').value.trim().toLowerCase();
   const list = chats.slice().sort((a, b) => b.updated - a.updated)
-    .filter(c => !q || c.title.toLowerCase().includes(q) || c.messages.some(m => (m.text || '').toLowerCase().includes(q)));
+    .filter(c => !q || (c.title || '').toLowerCase().includes(q) || c.messages.some(m => (m.text || '').toLowerCase().includes(q)));
   if (!list.length) { box.append(h('div', 'empty', q ? '找不到符合的對話' : '還沒有對話')); return; }
   for (const c of list) {
     const it = h('div', 'item' + (cur && c.id === cur.id ? ' on' : '')); it.dataset.id = c.id;
     const t = h('button', 't', c.title); t.dataset.act = 'open'; it.append(t);
     if (c.kind === 'game') it.append(h('span', 'tag', 'GAME'));
-    if (c.kind === 'agent') it.append(h('span', 'tag', 'CODE'));
+    if (c.kind === 'agent') it.append(h('span', 'tag', c.byClaude ? 'CLAUDE' : 'CODE'));
     if (cur && c.id === cur.id) {
       const r = h('button', 'mini', '改名'); r.dataset.act = 'rename';
       const d = h('button', 'mini', '刪除'); d.dataset.act = 'delete';
@@ -780,6 +800,7 @@ const PRICES = [
   [/^gemini-4-argon/,            [{ until: '2026-12-01', i: 2, o: 10 }, { i: 4, o: 20 }]],
   [/^gemini-4-carbon/,           [{ i: 2, o: 10 }]],
   [/^gemini-4-neon/,             [{ i: 3, o: 15 }]],
+  [/^gemini-helium/,             [{ i: 1.5, o: 7.5 }]],
   [/^gemini-4-hydrogen/,         [{ i: 1.5, o: 7.5 }]],
   [/^gemini-3\.[68]-flash(?!-lite)/, [{ until: '2027-01-01', i: 0.75, o: 3.75 }, { i: 1.5, o: 7.5 }]],
   [/^gemini-3\.5-flash-lite/,     [{ i: 0.30, o: 2.50 }]],
@@ -796,13 +817,15 @@ function priceOf(id, when, promptTokens) {
   const p = row[1].find(x => !x.until || day < x.until) || row[1][row[1].length - 1];
   return p.big && promptTokens > 200000 ? p.big : p;
 }
+const CACHE_RATE = 0.1;  // 快取命中的輸入 token 只收原價 1 折（Gemini 2.5 之後的模型，Vertex 與 Gemini API 皆同）
 function costOf(m) {
   const u = m.usage; if (!u) return null;
   const id = m.mid || String(m.model || '').replace(/^Vertex · /, '');
   const inTok = (u.promptTokenCount || 0) + (u.toolUsePromptTokenCount || 0);
   const outTok = (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0);
-  const p = priceOf(id, m.at, inTok); if (!p) return { inTok, outTok, usd: null };
-  return { inTok, outTok, usd: (inTok * p.i + outTok * p.o) / 1e6 };
+  const cached = Math.min(inTok, u.cachedContentTokenCount || 0);
+  const p = priceOf(id, m.at, inTok); if (!p) return { inTok, outTok, cached, usd: null };
+  return { inTok, outTok, cached, usd: ((inTok - cached) * p.i + cached * p.i * CACHE_RATE + outTok * p.o) / 1e6 };
 }
 const fmtTok = n => n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n);
 function fmtMoney(usd) {
@@ -826,6 +849,7 @@ function thinkOptions(id) {
     const pro = /pro/.test(id);
     return { kind: 'budget', opts: [['-1', '自動']].concat(pro ? [] : [['0', '關閉']], [['1024', '低'], ['8192', '中'], [pro ? '32768' : '24576', '高']]) };
   }
+  if (/^gemini-helium/.test(id)) return lv(['minimal', 'low', 'medium', 'high', 'xhigh']);
   if (/^gemini-4-(hydrogen|neon)/.test(id)) return lv(['low', 'medium', 'high', 'xhigh']);
   if (/^gemini-4/.test(id) || /^gemini-3\.8-flash(?!-lite)/.test(id)) return lv(['low', 'medium', 'high']);
   if (/^gemini-3(\.\d+)?-flash-lite/.test(id) || /^gemini-3\.6-flash/.test(id) || /^gemini-3-flash/.test(id)) return lv(['minimal', 'low', 'medium', 'high']);
@@ -877,7 +901,7 @@ async function runImage(chat, msg) {
   for (const a of u.atts || []) if (isImg(a)) input.push({ type: 'image', mime_type: a.mime, data: a.data });
   const body = { model: S.imgModel, input: input.length === 1 && input[0].type === 'text' ? u.text : input, response_format: Object.assign({ type: 'image' }, S.aspect ? { aspect_ratio: S.aspect } : {}) };
   const ctrl = new AbortController();
-  busy = { ctrl, msg }; msg.streaming = true; msg.model = S.imgModel; msg.mid = S.imgModel; msg.at = Date.now(); updateSend(); refreshMsg(msg);
+  busy = { ctrl, msg, chat }; msg.streaming = true; msg.model = S.imgModel; msg.mid = S.imgModel; msg.at = Date.now(); updateSend(); refreshMsg(msg);
   try {
     if (!keys.length) throw Object.assign(new Error('圖片生成目前走 Gemini API，需要 AI Studio 金鑰。請到設定把「服務」切到 Gemini API 填入金鑰，填好後可再切回 Vertex。'), { plain: true });
     if (!input.length) throw Object.assign(new Error('請輸入圖片描述。'), { plain: true });
@@ -955,12 +979,16 @@ function modelEl(m) {
   const gens = h('div', 'gens'), md = h('div', 'md'), foot = h('div', 'foot');
   if (m.stage) { const st = h('div', 'stage'); st.append(STAGE_NAMES[m.stage] || m.stage, h('b', '', m.round > 1 ? '第 ' + m.round + ' 輪' : '')); if (!(m.round > 1)) st.lastChild.remove(); el.append(st); }
   if (m.stage) el.dataset.stage = m.stage;
+  // 思考過程只在展開時才轉成畫面，收合時不花時間重畫
+  let drawn = null;
+  const drawThoughts = () => { if (drawn !== m.thoughts) { drawn = m.thoughts; th.lastChild.innerHTML = renderMD(m.thoughts || ''); } };
+  th.addEventListener('toggle', () => { if (th.open) drawThoughts(); });
   el.append(th, gens, md, foot);
   el._update = () => {
     const final = !m.streaming;
     if (m.stage === 'evaluator') { if (final && m.text) el.dataset.verdict = /^[\s*#`>]*PASS\b/i.test(m.text) ? 'pass' : 'fail'; else delete el.dataset.verdict; }
     th.hidden = !m.thoughts;
-    if (m.thoughts) th.lastChild.innerHTML = renderMD(m.thoughts);
+    if (m.thoughts && th.open) drawThoughts();
     gens.hidden = !(m.images && m.images.length);
     if (!gens.hidden && gens.childElementCount !== m.images.length) { gens.innerHTML = ''; m.images.forEach(g => { const i = new Image(); i.src = 'data:' + g.mime + ';base64,' + g.data; i.alt = '生成的圖片'; i.dataset.act = 'viewgen'; i.tabIndex = 0; i.setAttribute('role', 'button'); gens.append(i); }); }
     if (m.text) renderBlocks(md, m.text, final);
@@ -968,7 +996,7 @@ function modelEl(m) {
       md._blk = null;
       if (m.streaming) {
         const sec = Math.floor((Date.now() - (m.at || Date.now())) / 1000);
-        md.innerHTML = '<span class="thinking"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span>' + (m.retry ? '沒有收到回覆，自動重試中（' + m.retry + ' / 2）' : m.thoughts ? '思考中' : '正在回覆') + (sec >= 2 ? ' · ' + sec + ' 秒' : '') + '</span></span>';
+        md.innerHTML = '<span class="thinking"><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span>' + (m.retry ? '沒有收到回覆，自動重試中（' + m.retry + ' / ' + (m.retryMax || 2) + '）' : m.thoughts ? '思考中' : '正在回覆') + (sec >= 2 ? ' · ' + sec + ' 秒' : '') + '</span></span>';
       } else md.innerHTML = '';
     }
     foot.innerHTML = '';
@@ -1000,7 +1028,7 @@ function modelEl(m) {
     if (m.thinkMs >= 1000) bits.push('思考 ' + Math.round(m.thinkMs / 1000) + ' 秒');
     if (m.retry && m.text) bits.push('自動重試 ' + m.retry + ' 次');
     const k = costOf(m);
-    if (k) bits.push('輸入 ' + fmtTok(k.inTok) + ' · 輸出 ' + fmtTok(k.outTok), k.usd == null ? '無此模型價格' : fmtMoney(k.usd));
+    if (k) bits.push('輸入 ' + fmtTok(k.inTok) + (k.cached ? '（快取 ' + fmtTok(k.cached) + '）' : '') + ' · 輸出 ' + fmtTok(k.outTok), k.usd == null ? '無此模型價格' : fmtMoney(k.usd));
     if (bits.length) acts.append(h('span', 'meta', bits.join(' · ')));
     foot.append(acts);
   };
@@ -1019,16 +1047,25 @@ function renderChat() {
   for (const m of cur.messages) { if (m.silent) continue; const el = m.role === 'user' ? userEl(m) : m.role === 'tool' ? toolEl(m) : modelEl(m); els.set(m.id, el); box.append(el); }
   stick = true; toBottom(); renderPipe();
 }
+// 串流時的重畫：短回覆每個畫格更新，長回覆改成每 150 毫秒一次，避免越寫越卡
+function painter(msg) {
+  let raf = 0, t = 0;
+  const draw = () => { raf = t = 0; refreshMsg(msg); };
+  const paint = () => { if (raf || t) return; if (msg.text.length > 12000) t = setTimeout(draw, 150); else raf = requestAnimationFrame(draw); };
+  paint.cancel = () => { cancelAnimationFrame(raf); clearTimeout(t); raf = t = 0; };
+  return paint;
+}
 function toBottom() { const s = $('#scroll'); s.scrollTop = s.scrollHeight; $('#toBottom').hidden = true; }
 function refreshMsg(m) { const el = els.get(m.id); if (el && el._update) { el._update(); if (stick) toBottom(); } if (m.stage) renderPipe(); }
 
 function grow() { const i = $('#input'); i.style.height = 'auto'; i.style.height = i.scrollHeight + 'px'; }
 function updateSend() {
   const b = $('#send');
-  b.classList.toggle('stop', !!busy);
-  b.setAttribute('aria-label', busy ? '停止' : '送出');
-  b.innerHTML = busy ? '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>' : '<svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
-  b.disabled = !busy && !$('#input').value.trim() && !pending.length;
+  const on = !!active() && (!activeChat() || activeChat() === cur);
+  b.classList.toggle('stop', on);
+  b.setAttribute('aria-label', on ? '停止' : '送出');
+  b.innerHTML = on ? '<svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>' : '<svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>';
+  b.disabled = !on && !$('#input').value.trim() && !pending.length;
 }
 function renderAtts() {
   const r = $('#attRow'); r.innerHTML = ''; r.hidden = !pending.length;
@@ -1040,7 +1077,7 @@ function renderAtts() {
 }
 
 function startEdit(m) {
-  if (busy) return toast('請先停止目前的回覆');
+  if (active()) return toast('請先停止目前的回覆');
   editing = m.id; pending = (m.atts || []).slice(); $('#input').value = m.text; $('#banner').hidden = false;
   renderAtts(); grow(); updateSend(); $('#input').focus();
 }
@@ -1183,6 +1220,22 @@ function explain(e) {
     : !s ? (isVertex() ? '連線失敗。可能是網路問題，或 Vertex AI 不接受從瀏覽器直接呼叫。' : '連線失敗，請檢查網路。') : '發生錯誤。';
   return t + (raw ? '（' + (s ? s + '：' : '') + raw.slice(0, 300) + '）' : '');
 }
+// 可以被「停止」中斷的等待；用 Worker 計時，視窗縮小時也不會被瀏覽器放慢
+const ticker = (() => {
+  try {
+    const w = new Worker(URL.createObjectURL(new Blob(['onmessage=e=>setTimeout(()=>postMessage(e.data.id),e.data.ms)'], { type: 'text/javascript' })));
+    const waits = new Map(); let n = 0;
+    w.onmessage = e => { const f = waits.get(e.data); waits.delete(e.data); if (f) f(); };
+    return (f, ms) => { const id = ++n; waits.set(id, f); w.postMessage({ id, ms }); };
+  } catch { return (f, ms) => { setTimeout(f, ms); }; }
+})();
+const aborted = () => Object.assign(new Error('已停止'), { name: 'AbortError' });
+const sleep = (ms, signal) => new Promise((res, rej) => {
+  if (signal && signal.aborted) return rej(aborted());
+  const stop = () => rej(aborted());
+  if (signal) signal.addEventListener('abort', stop, { once: true });
+  ticker(() => { if (signal) signal.removeEventListener('abort', stop); res(); }, ms);
+});
 async function stream(key, model, body, signal, onChunk) {
   const ep = endpoint(model, 'streamGenerateContent', key);
   const res = await fetch(ep.url, { method: 'POST', headers: ep.headers, body: JSON.stringify(body), signal });
@@ -1238,9 +1291,8 @@ async function run(chat, msg, opts) {
   if (S.lenient) body.safetySettings = ['HARM_CATEGORY_HARASSMENT', 'HARM_CATEGORY_HATE_SPEECH', 'HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_DANGEROUS_CONTENT'].map(category => ({ category, threshold: 'OFF' }));
 
   const ctrl = new AbortController();
-  busy = { ctrl, msg }; msg.streaming = true; msg.model = (isVertex() ? 'Vertex · ' : '') + MODEL; msg.mid = MODEL; msg.at = Date.now(); updateSend();
-  let raf = 0;
-  const paint = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; refreshMsg(msg); }); };
+  busy = { ctrl, msg, chat }; msg.streaming = true; msg.model = (isVertex() ? 'Vertex · ' : '') + MODEL; msg.mid = MODEL; msg.at = Date.now(); updateSend();
+  const paint = painter(msg);
   const tick = setInterval(() => { if (!msg.text) refreshMsg(msg); }, 1000);
   const onChunk = j => {
     if (j.error) { const e = new Error(j.error.message || ''); e.status = j.error.code; throw e; }
@@ -1257,7 +1309,7 @@ async function run(chat, msg, opts) {
     paint();
   };
   // 沒有回傳文字時自動重試：暫時性錯誤、空回覆、偶發的安全攔截最多再試 2 次
-  const MAXR = 2, wait = ms => new Promise(r => setTimeout(r, ms));
+  const MAXR = 2, wait = ms => sleep(ms, ctrl.signal);
   const transient = e => !e.status || e.status === 429 || e.status >= 500;
   const reset = () => { msg.thoughts = ''; delete msg.note; delete msg.finish; delete msg.sources; delete msg.thinkMs; msg.at = Date.now(); };
   try {
@@ -1287,7 +1339,7 @@ async function run(chat, msg, opts) {
   } catch (e) {
     if (e.name === 'AbortError') msg.note = '已停止。'; else msg.error = explain(e);
   }
-  cancelAnimationFrame(raf); clearInterval(tick); delete msg.streaming; busy = null; updateSend();
+  paint.cancel(); clearInterval(tick); delete msg.streaming; busy = null; updateSend();
   refreshMsg(msg); if (cur === chat) showTotal(); await persist(chat); renderList();
   if (chat.auto && msg.text) autoTitle(chat);
 }
@@ -1297,9 +1349,9 @@ async function autoTitle(chat) {
   const key = activeKeys()[0], first = chat.messages.find(m => m.role === 'user');
   if (!key || !first || !first.text) return;
   try {
-    const ep = endpoint(S.model, 'generateContent', key);
+    const ep = endpoint(S.model, 'generateContent', key), to = thinkOptions(S.model);
     const r = await fetch(ep.url, { method: 'POST', headers: ep.headers,
-      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: '請為以下對話開頭取一個不超過 12 個字的繁體中文標題。只輸出標題本身，不要引號、標點或說明。\n\n' + first.text.slice(0, 600) }] }] }) });
+      body: JSON.stringify({ ...(to && to.kind === 'level' ? { generationConfig: { thinkingConfig: { thinkingLevel: to.opts[0][0] } } } : {}), contents: [{ role: 'user', parts: [{ text: '請為以下對話開頭取一個不超過 12 個字的繁體中文標題。只輸出標題本身，不要引號、標點或說明。\n\n' + first.text.slice(0, 600) }] }] }) });
     if (!r.ok) return;
     const j = await r.json();
     const t = ((j.candidates[0].content.parts || []).filter(p => !p.thought).map(p => p.text || '').join('')).trim().split('\n')[0].replace(/^["「『《]+|["」』》。]+$/g, '').slice(0, 30);
@@ -1308,7 +1360,7 @@ async function autoTitle(chat) {
 }
 
 /* ---------- 動作 ---------- */
-function newChat() { saveDraft(true); stopSpeak(); if (busy) busy.ctrl.abort(); cur = null; studioNew = false; agentNew = false; editing = null; $('#banner').hidden = true; S.last = ''; saveS(); renderChat(); renderList(); closeDrawer(); loadDraft(); if (!narrow()) $('#input').focus(); }
+function newChat() { saveDraft(true); stopSpeak(); if (active() && !(job && job.kind === 'agent')) stopAll(); cur = null; studioNew = false; agentNew = false; editing = null; $('#banner').hidden = true; S.last = ''; saveS(); renderChat(); renderList(); closeDrawer(); loadDraft(); if (!narrow()) $('#input').focus(); }
 function openChat(id) { const c = chats.find(x => x.id === id); if (!c) return; saveDraft(true); stopSpeak(); cur = c; studioNew = false; agentNew = false; editing = null; $('#banner').hidden = true; S.last = id; saveS(); renderChat(); renderList(); closeDrawer(); loadDraft(); }
 
 /* ---------- 製作遊戲模式：Planner 規劃 → Builder 實作 → 實際執行檢查 → Evaluator 審查，不通過就退回 Builder ---------- */
@@ -1339,12 +1391,17 @@ const GAME_SYS = {
 };
 let gameAbort = false;
 async function runGame(chat, userMsg, firstMsg) {
+  job = { chat, kind: 'game', ctrl: new AbortController() }; updateSend();
+  try { await gameLoop(chat, userMsg, firstMsg); }
+  finally { job = null; updateSend(); if (cur === chat) renderPipe(); }
+}
+async function gameLoop(chat, userMsg, firstMsg) {
   const want = [userMsg.text || '', ...(userMsg.atts || []).filter(a => a.kind === 'text').map(a => '【附件：' + a.name + '】\n' + a.text)].join('\n\n');
   const imgs = (userMsg.atts || []).filter(a => a.kind !== 'text').map(a => ({ inlineData: { mimeType: a.mime, data: a.data } }));
   const prevPlan = lastStage({ messages: chat.messages.slice(0, chat.messages.indexOf(userMsg)) }, 'planner');
   const prevBuild = lastStage({ messages: chat.messages.slice(0, chat.messages.indexOf(userMsg)) }, 'builder');
   let code = prevBuild ? lastHtml(prevBuild.text) : '';
-  const M = S.gameModels, ok = m => m && m.text && !m.error && m.note !== '已停止' && !gameAbort;
+  const M = S.gameModels, ok = m => m && m.text && !m.error && m.note !== '已停止。' && !gameAbort;
   const stage = async (name, round, parts, reuse) => {
     const m = reuse || { id: uid(), role: 'model', text: '' };
     m.stage = name; m.round = round;
@@ -1496,12 +1553,15 @@ window.addEventListener('resize', () => updatePane());
    Gemini 透過函式呼叫使用下面的工具；讀取類工具直接執行，修改檔案與執行指令依核准方式詢問使用者。 */
 var LOCAL = window.GH_LOCAL || null;
 function isAgent() { return cur ? cur.kind === 'agent' : agentNew; }
+const STOPPABLE = new Set(['run', 'godot-check', 'godot-run', 'search', 'find']);   // 按停止時要立刻中斷的功能
 async function api(path, body) {
   let r;
-  try { r = await fetch('/api/' + path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-GH-Token': LOCAL.token }, body: JSON.stringify(body || {}) }); }
-  catch { throw new Error('連不到本機伺服器，請確認「Gemini 對話台」的啟動視窗還開著。'); }
-  let j = {}; try { j = await r.json(); } catch {}
-  if (!r.ok || j.error) throw new Error(j.error || ('本機伺服器錯誤（HTTP ' + r.status + '）'));
+  const signal = STOPPABLE.has(path) && job ? job.ctrl.signal : undefined;
+  try { r = await fetch('/api/' + path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-GH-Token': LOCAL.token }, body: JSON.stringify(body || {}), signal }); }
+  catch (e) { throw new Error(e.name === 'AbortError' ? '已停止。' : '連不到本機伺服器，請確認「Gemini 對話台」的啟動視窗還開著。'); }
+  let j = null; try { j = await r.json(); } catch {}
+  if (signal && signal.aborted) throw new Error('已停止。');
+  if (!r.ok || !j || j.error) throw Object.assign(new Error((j && j.error) || ('本機伺服器錯誤（HTTP ' + r.status + '）')), { status: r.status });
   return j;
 }
 function newAgent() { newChat(); agentNew = true; renderChat(); }
@@ -1582,7 +1642,7 @@ function agentWelcome() {
 
 const AGENT_TOOLS = [
   { name: 'list_dir', description: '列出資料夾內容。recursive=true 時會往下列出子資料夾（略過 node_modules、.git 等）。', parameters: { type: 'object', properties: { path: { type: 'string', description: '相對於工作資料夾的路徑，預設為 .' }, recursive: { type: 'boolean' } } } },
-  { name: 'read_file', description: '讀取文字檔內容。大檔案可用 offset（從第幾行開始，1 起算）與 limit（讀幾行）分段讀。', parameters: { type: 'object', properties: { path: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' } }, required: ['path'] } },
+  { name: 'read_file', description: '讀取文字檔內容，預設一次讀 400 行；total_lines 比較多時用 offset（從第幾行開始，1 起算）與 limit（讀幾行）分段讀。', parameters: { type: 'object', properties: { path: { type: 'string' }, offset: { type: 'integer' }, limit: { type: 'integer' } }, required: ['path'] } },
   { name: 'write_file', description: '建立新檔或整個覆寫檔案（自動建立上層資料夾）。修改既有檔案的一部分請改用 edit_file。', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string', description: '完整的檔案內容' } }, required: ['path', 'content'] } },
   { name: 'edit_file', description: '把檔案中的 old_text 換成 new_text。old_text 必須與檔案內容完全一致（含空白與縮排），且只出現一次；要全部替換時設 replace_all=true。', parameters: { type: 'object', properties: { path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' }, replace_all: { type: 'boolean' } }, required: ['path', 'old_text', 'new_text'] } },
   { name: 'search', description: '在檔案內容中搜尋正規表示式，回傳「檔案:行號: 內容」。', parameters: { type: 'object', properties: { pattern: { type: 'string' }, path: { type: 'string', description: '搜尋範圍，預設為整個工作資料夾' }, include: { type: 'string', description: '只搜尋符合這個檔名樣式的檔案，例如 *.js' } }, required: ['pattern'] } },
@@ -1601,6 +1661,14 @@ const TOOL_INFO = {
   search: ['搜尋', a => a.pattern + (a.include ? '　' + a.include : '')], find_files: ['找檔案', a => a.pattern], run_command: ['執行', a => a.command],
   background_task: ['背景工作', a => (a.action === 'stop' ? '停止 ' : '查看 ') + a.id], todo_write: ['待辦清單', a => (a.todos || []).filter(t => t.status === 'completed').length + ' / ' + (a.todos || []).length + ' 完成']
 };
+const GODOT_JUNK = /(^|[\\/])\.godot([\\/]|$)|\.(import|uid)$/i;   // Godot 自動產生的檔案，對寫程式沒有幫助
+const isGodotChat = c => !!(c.godot ?? S.agentGodot);
+function dropJunk(c, list, pathOf) {
+  if (!isGodotChat(c)) return { list, skipped: 0 };
+  const kept = list.filter(x => !GODOT_JUNK.test(pathOf(x)));
+  return { list: kept, skipped: list.length - kept.length };
+}
+const skipNote = n => n ? '\n（已略過 ' + n + ' 個 Godot 自動產生的檔案：.godot/、*.import、*.uid）' : '';
 const clip = (t, n) => { t = String(t == null ? '' : t); return t.length > n ? t.slice(0, n) + '\n…（以下省略 ' + (t.length - n) + ' 字）' : t; };
 const AGENT_RUN = {
   async godot_check(c, a) {
@@ -1620,12 +1688,12 @@ const AGENT_RUN = {
     const out = (j.running ? (a.editor ? '編輯器已開啟' : '遊戲視窗已開啟') : '程式已結束（結束代碼 ' + j.exit_code + '）') + '，背景工作編號 ' + j.id + ((j.errors || []).length ? '\n\n【錯誤】\n' + j.errors.join('\n\n') : '') + (j.output ? '\n\n' + clip(j.output, 6000) : '');
     return { model: { id: j.id, running: j.running, exit_code: j.exit_code, errors: j.errors, error_count: j.error_count, output: clip(j.output, 8000) }, out, status: (j.errors || []).length || (!j.running && j.exit_code) ? 'err' : 'ok' };
   },
-  async list_dir(c, a) { const j = await api('list', { root: c.root, path: a.path || '.', recursive: !!a.recursive }); const txt = j.entries.map(e => e.name + (e.type === 'dir' ? '/' : '')).join('\n') || '（空資料夾）'; return { model: { entries: txt, truncated: !!j.truncated }, out: txt + (j.truncated ? '\n…（項目太多，已截斷）' : '') }; },
-  async read_file(c, a) { const j = await api('read', { root: c.root, path: a.path, offset: a.offset || 1, limit: a.limit || 2000 }); return { model: { content: j.content, from_line: j.start, to_line: j.end, total_lines: j.total }, out: '第 ' + j.start + '–' + j.end + ' 行，共 ' + j.total + ' 行\n\n' + j.content }; },
+  async list_dir(c, a) { const j = await api('list', { root: c.root, path: a.path || '.', recursive: !!a.recursive, godot: isGodotChat(c) }); const d = dropJunk(c, j.entries, e => e.name); const txt = (d.list.map(e => e.name + (e.type === 'dir' ? '/' : '')).join('\n') || '（空資料夾）') + skipNote(d.skipped); return { model: { entries: txt, truncated: !!j.truncated }, out: txt + (j.truncated ? '\n…（項目太多，已截斷）' : '') }; },
+  async read_file(c, a) { const j = await api('read', { root: c.root, path: a.path, offset: a.offset || 1, limit: a.limit || 400 }); return { model: { content: j.content, from_line: j.start, to_line: j.end, total_lines: j.total }, out: '第 ' + j.start + '–' + j.end + ' 行，共 ' + j.total + ' 行\n\n' + j.content }; },
   async write_file(c, a) { const j = await api('write', { root: c.root, path: a.path, content: a.content || '' }); return { model: { ok: true, created: j.created, bytes: j.bytes }, out: (j.created ? '已建立' : '已覆寫') + '，' + j.bytes + ' 位元組' }; },
   async edit_file(c, a) { const j = await api('edit', { root: c.root, path: a.path, old_text: a.old_text || '', new_text: a.new_text || '', replace_all: !!a.replace_all }); return { model: { ok: true, replacements: j.replacements }, out: '已替換 ' + j.replacements + ' 處' }; },
-  async search(c, a) { const j = await api('search', { root: c.root, pattern: a.pattern, path: a.path || '.', include: a.include || '' }); const txt = j.matches.join('\n') || '（沒有符合的結果）'; return { model: { matches: txt, truncated: !!j.truncated }, out: txt }; },
-  async find_files(c, a) { const j = await api('find', { root: c.root, pattern: a.pattern, path: a.path || '.' }); const txt = j.files.join('\n') || '（沒有找到）'; return { model: { files: txt, truncated: !!j.truncated }, out: txt }; },
+  async search(c, a) { const j = await api('search', { root: c.root, pattern: a.pattern, path: a.path || '.', include: a.include || '', godot: isGodotChat(c) }); const d = dropJunk(c, j.matches, x => String(x).split(':')[0]); const txt = (d.list.join('\n') || '（沒有符合的結果）') + skipNote(d.skipped); return { model: { matches: txt, truncated: !!j.truncated }, out: txt }; },
+  async find_files(c, a) { const j = await api('find', { root: c.root, pattern: a.pattern, path: a.path || '.', godot: isGodotChat(c) }); const d = dropJunk(c, j.files, x => String(x)); const txt = (d.list.join('\n') || '（沒有找到）') + skipNote(d.skipped); return { model: { files: txt, truncated: !!j.truncated }, out: txt }; },
   async run_command(c, a) {
     const j = await api('run', { root: c.root, cwd: a.cwd || '.', command: a.command, timeout_sec: Math.min(600, a.timeout_sec || 120), background: !!a.background });
     if (j.id) return { model: { started: true, id: j.id, note: '已在背景執行，用 background_task 查看輸出' }, out: '已在背景啟動（編號 ' + j.id + '）' };
@@ -1638,7 +1706,6 @@ const AGENT_RUN = {
 const needsOk = (c, name) => {
   const kind = name === 'write_file' || name === 'edit_file' ? 'edit' : name === 'run_command' || name === 'godot_check' || name === 'godot_run' ? 'run' : '';
   if (!kind) return '';
-  if (name === 'background_task') return '';  // 查看或停止自己啟動的程式不必再問
   const mode = c.mode || 'ask'; c.allow = c.allow || {};
   if (mode === 'all' || c.allow[kind]) return '';
   if (kind === 'edit' && mode === 'edits') return '';
@@ -1655,29 +1722,33 @@ function toolEl(m) {
     sum.append(h('i', 'ti'), h('span', 'tv', verb), h('span', 'tt', String(tgt(m.args || {}) || '')), h('span', 'ts', { run: '進行中', wait: '等待核准', ok: '完成', err: '失敗', deny: '已拒絕' }[m.status] || ''));
     card.append(sum);
     const a = m.args || {};
-    if (m.name === 'todo_write') {
-      const ul = h('ul', 'todo'); (a.todos || []).forEach(t => ul.append(h('li', t.status, t.content))); card.append(ul); card.open = true;
-    } else {
+    // 長任務會有上千張卡片，內容等到展開時才產生，畫面才不會越來越慢
+    const fill = () => {
+      if (card._full) return; card._full = true;
+      const add = (...x) => x.forEach(e => card.insertBefore(e, card.querySelector(':scope > .appr')));
+      if (m.name === 'todo_write') {
+        const ul = h('ul', 'todo'); (a.todos || []).forEach(t => ul.append(h('li', t.status, t.content))); add(ul); return;
+      }
       if (m.name === 'edit_file') {
         const pre = h('pre', 'diff');
         String(a.old_text || '').split('\n').forEach(l => pre.append(h('span', 'del', '- ' + l)));
         String(a.new_text || '').split('\n').forEach(l => pre.append(h('span', 'ins', '+ ' + l)));
-        card.append(h('div', 'lab', '修改內容'), pre); card.open = m.status === 'wait' || m.open;
+        add(h('div', 'lab', '修改內容'), pre);
       } else if (m.name === 'write_file') {
-        card.append(h('div', 'lab', '檔案內容（' + String(a.content || '').split('\n').length + ' 行）'), h('pre', '', clip(a.content, 6000)));
-        card.open = m.status === 'wait';
+        add(h('div', 'lab', '檔案內容（' + String(a.content || '').split('\n').length + ' 行）'), h('pre', '', clip(a.content, 6000)));
       } else if (m.name === 'run_command') {
-        card.append(h('div', 'lab', '指令' + (a.cwd && a.cwd !== '.' ? '（在 ' + a.cwd + '）' : '') + (a.background ? '，背景執行' : '')), h('pre', '', a.command || ''));
-        card.open = m.status === 'wait';
+        add(h('div', 'lab', '指令' + (a.cwd && a.cwd !== '.' ? '（在 ' + a.cwd + '）' : '') + (a.background ? '，背景執行' : '')), h('pre', '', a.command || ''));
       }
-      if (m.out) { card.append(h('div', 'lab', m.status === 'err' ? '錯誤' : '結果'), h('pre', '', m.out)); }
-    }
+      if (m.out) add(h('div', 'lab', m.status === 'err' ? '錯誤' : '結果'), h('pre', '', m.out));
+    };
+    card.addEventListener('toggle', () => { if (card.open) fill(); });
+    if (m.status === 'wait' || m.name === 'todo_write') { fill(); card.open = true; }
     if (m.status === 'wait') {
       const ap = h('div', 'appr'), kind = m.kind;
       ap.append(h('div', 'q', m.name === 'godot_check' ? '要用 Godot 檢查專案嗎？（會執行專案裡的程式）' : m.name === 'godot_run' ? '要開啟遊戲視窗嗎？' : kind === 'run' ? '要執行這個指令嗎？' : '要套用這個修改嗎？'));
       const btn = (t, v, cls) => { const b = h('button', cls || '', t); b.onclick = () => { const f = approvals.get(m.id); if (f) { approvals.delete(m.id); f(v); } }; ap.append(b); };
       btn('允許', 'yes', 'yes'); btn(kind === 'run' ? '這個任務都允許執行指令' : '這個任務都允許修改', 'always'); btn('拒絕', 'deny');
-      card.append(ap); card.open = true;
+      card.append(ap);
     }
     el.append(card);
   };
@@ -1696,12 +1767,14 @@ async function runTool(chat, fc, usageHolder) {
   if (!impl) { m.status = 'err'; m.out = '沒有這個工具：' + name; refreshMsg(m); return { error: m.out }; }
   const kind = needsOk(chat, name);
   if (kind) {
-    m.status = 'wait'; m.kind = kind; refreshMsg(m); toBottom();
+    m.status = 'wait'; m.kind = kind; refreshMsg(m); if (cur === chat) toBottom();
+    if (job && job.report) job.report();
     const ans = agentAbort ? 'deny' : await new Promise(res => approvals.set(m.id, res));
     if (ans === 'deny') { m.status = 'deny'; refreshMsg(m); return { error: '使用者拒絕了這個操作。不要換個方式重做，先說明你想做什麼並詢問使用者。' }; }
     if (ans === 'always') { chat.allow = chat.allow || {}; chat.allow[kind] = true; }
     m.status = 'run'; refreshMsg(m);
   }
+  if (job && job.report) job.report();
   try {
     const r = await impl(chat, args);
     m.status = r.status || 'ok'; m.out = r.out; refreshMsg(m);
@@ -1739,6 +1812,7 @@ const AGENT_SYS = (chat, ctx) => [
   '作業系統是 Windows，run_command 使用 PowerShell 語法（例如用 ; 串接指令、Get-ChildItem、Remove-Item、Start-Process）。',
   '工作原則：',
   '- 動手前先用 list_dir、find_files、search、read_file 了解現況，不要猜測檔案內容。',
+  '- 大檔案先用 search 找到要改的位置，再用 read_file 的 offset／limit 只讀需要的片段，不要整份重複讀。',
   '- 修改既有檔案優先用 edit_file，old_text 要從 read_file 的結果原樣複製（含縮排）；建立新檔或要整份重寫才用 write_file。',
   '- 三個步驟以上的工作先用 todo_write 列出待辦，開始與完成每一項時更新狀態。',
   '- 改完盡量執行程式、測試或建置來驗證；會持續執行的程式用 background=true。網頁可用 Start-Process 檔名 在瀏覽器開啟。',
@@ -1757,29 +1831,90 @@ function partsOf(u) {
   if (u.text) parts.push({ text: u.text });
   return parts;
 }
-async function runAgent(chat, u) {
-  const keys = activeKeys();
-  chat.agent = chat.agent || [];
+// 把前幾輪的大型工具內容換成短摘要（只處理副本，chat.agent 原始紀錄不變）
+const COMPACT_NOTE = '舊內容已省略以節省 token；需要時請重新讀取';
+function compactCopy(turns) {
+  const out = JSON.parse(JSON.stringify(turns));
+  const cut = (s, n) => { s = String(s == null ? '' : s); return s.length <= n ? s : s.slice(0, n) + '…（' + COMPACT_NOTE + '）'; };
+  for (const t of out) for (const p of t.parts || []) {
+    const fc = p.functionCall, fr = p.functionResponse;
+    if (fc && fc.args) {
+      const a = fc.args;
+      if (fc.name === 'write_file' && typeof a.content === 'string' && a.content.length > 300) a.content = '（已寫入完整檔案，共 ' + a.content.split('\n').length + ' 行；' + COMPACT_NOTE + '）';
+      else if (fc.name === 'edit_file') { a.old_text = cut(a.old_text, 200); a.new_text = cut(a.new_text, 200); }
+      else if (fc.name === 'todo_write' && Array.isArray(a.todos) && a.todos.length > 1) a.todos = [{ content: '（舊待辦清單已省略）', status: 'completed' }];
+    }
+    if (fr && fr.response && typeof fr.response === 'object') {
+      const r = fr.response;
+      if (fr.name === 'read_file' && typeof r.content === 'string' && r.content.length > 300) r.content = '（' + COMPACT_NOTE + '）';
+      for (const k of ['entries', 'matches', 'files']) if (typeof r[k] === 'string') r[k] = cut(r[k], 600);
+      if (typeof r.output === 'string') r.output = cut(r.output, 1500);
+      if (typeof r.log_tail === 'string') r.log_tail = cut(r.log_tail, 1500);
+      if (fr.name === 'godot_check') delete r.stages;
+      if (Array.isArray(r.errors) && r.errors.length) r.errors = r.errors.slice(0, 5).map(e => cut(e, 500));
+      if (Array.isArray(r.warnings) && r.warnings.length > 5) r.warnings = r.warnings.slice(0, 5);
+    }
+  }
+  return out;
+}
+// 視窗在任務途中關閉時，紀錄可能停在「等工具回傳」；補上結果，之後才能接著做
+const hasCall = t => t && t.role === 'model' && (t.parts || []).some(p => p.functionCall);
+function healAgent(c) {
+  if (c.kind !== 'agent') return;
+  for (const m of c.messages) if (m.role === 'tool' && (m.status === 'run' || m.status === 'wait')) { m.status = 'deny'; m.out = m.out || '對話台在執行途中關閉，這個操作沒有完成。'; }
+  const t = c.agent && c.agent[c.agent.length - 1];
+  if (hasCall(t)) c.agent.push({ role: 'user', parts: t.parts.filter(p => p.functionCall).map(p => ({ functionResponse: Object.assign({ name: p.functionCall.name, response: { error: '對話台在執行途中關閉，這個操作沒有完成。' } }, p.functionCall.id ? { id: p.functionCall.id } : {}) })) });
+}
+const SAFETY_OFF = () => ['HARM_CATEGORY_HARASSMENT', 'HARM_CATEGORY_HATE_SPEECH', 'HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_DANGEROUS_CONTENT'].map(category => ({ category, threshold: 'OFF' }));
+const COMPACT_AT = 150000, COMPACT_KEEP = 16;   // 單次任務太長時，輸入超過這麼多 token 就壓縮較早的步驟，只保留最近幾則原文
+// opts：{ model, think, maxSteps, report }，Claude 指派任務時使用；一般情況用畫面上的設定
+async function runAgent(chat, u, opts) {
+  opts = opts || {};
+  job = { chat, kind: 'agent', ctrl: new AbortController(), report: opts.report }; agentAbort = false; updateSend();
+  try { return await agentLoop(chat, u, opts); }
+  finally {
+    job = null; busy = null; updateSend();
+    const el = els.get(u.id); if (el && cur === chat) { const n = userEl(u); el.replaceWith(n); els.set(u.id, n); }   // 執行完才能編輯，補上「編輯」按鈕
+    await persist(chat); renderList(); if (cur === chat) showTotal();
+    if (chat.auto && !chat.deleted) autoTitle(chat);
+  }
+}
+async function agentLoop(chat, u, opts) {
+  const keys = activeKeys(), signal = job.ctrl.signal, MODEL = opts.model || S.model;
+  const say = note => { const n = { id: uid(), role: 'model', text: '', note }; addMsg(chat, n); return n; };
+  chat.agent = chat.agent || []; healAgent(chat);
   u.ai = chat.agent.length;   // 編輯或重新產生時，模型對話紀錄要退回到這裡
+  // mark 之前的紀錄用壓縮版送出；mark 只在必要時往後移，讓前段內容保持不變、快取才會命中
+  let mark = u.ai, canCompact = S.compactHistory !== false, old = null;
+  const pack = to => { mark = to; old = canCompact && to > 0 ? compactCopy(chat.agent.slice(0, to)) : null; };
+  pack(mark);
+  const history = () => old ? old.concat(chat.agent.slice(mark)) : chat.agent;
   chat.agent.push({ role: 'user', parts: partsOf(u) });
-  agentAbort = false;
   const ctx = await agentContext(chat);
-  const sys = AGENT_SYS(chat, ctx);
+  const sys = AGENT_SYS(chat, ctx), tools = [{ functionDeclarations: chat.godot ? AGENT_TOOLS.concat(GODOT_TOOLS) : AGENT_TOOLS }];
   const holder = { usage: null };
-  const wait = ms => new Promise(r => setTimeout(r, ms));
-  for (let step = 0; step < 60 && !agentAbort; step++) {
-    const m = { id: uid(), role: 'model', text: '', streaming: true, model: (isVertex() ? 'Vertex · ' : '') + S.model, mid: S.model, at: Date.now() };
+  const gc = {}, tc = {}, to = thinkOptions(MODEL), tv = opts.think || S.think[MODEL];
+  if (S.thoughts) tc.includeThoughts = true;
+  if (to && tv && to.opts.some(([v]) => v === tv)) { if (to.kind === 'level') tc.thinkingLevel = tv; else tc.thinkingBudget = Number(tv); }
+  if (Object.keys(tc).length) gc.thinkingConfig = tc;
+  let safety = S.lenient ? SAFETY_OFF() : null;
+  const maxSteps = Math.max(0, Math.floor(Number(opts.maxSteps != null ? opts.maxSteps : S.agentMaxSteps) || 0));   // 0 = 不限
+  let lastSig = '', sameCount = 0, empties = 0;
+  const WAITS = [2000, 5000, 12000, 30000];   // 暫時性錯誤最多再試 4 次，間隔逐漸拉長
+  for (let step = 0; ; step++) {
+    if (agentAbort) { say('已停止。'); return { status: 'stopped' }; }
+    if (maxSteps && step >= maxSteps) { say('已達單次任務的步數上限（' + maxSteps + ' 步，可在設定調整，0 是不限）。輸入「繼續」可以接著做。'); return { status: 'limit' }; }
+    const m = { id: uid(), role: 'model', text: '', streaming: true, model: (isVertex() ? 'Vertex · ' : '') + MODEL, mid: MODEL, at: Date.now() };
     addMsg(chat, m);
-    const ctrl = new AbortController(); busy = { ctrl, msg: m }; updateSend();
-    const gc = {}, to = thinkOptions(S.model), tv = S.think[S.model], tc = {};
-    if (S.thoughts) tc.includeThoughts = true;
-    if (to && tv && to.opts.some(([v]) => v === tv)) { if (to.kind === 'level') tc.thinkingLevel = tv; else tc.thinkingBudget = Number(tv); }
-    if (Object.keys(tc).length) gc.thinkingConfig = tc;
-    const body = { contents: chat.agent, systemInstruction: { parts: [{ text: sys }] }, tools: [{ functionDeclarations: chat.godot ? AGENT_TOOLS.concat(GODOT_TOOLS) : AGENT_TOOLS }] };
+    const ctrl = new AbortController(); busy = { ctrl, msg: m, chat }; updateSend();
+    const body = { contents: history(), systemInstruction: { parts: [{ text: sys }] }, tools };
     if (Object.keys(gc).length) body.generationConfig = gc;
-    let raw = [], paint = 0;
+    if (safety) body.safetySettings = safety;
+    let raw = [], err = null;
+    const paint = painter(m), tick = setInterval(() => { if (!m.text) refreshMsg(m); }, 1000);
     const onChunk = j => {
       if (j.error) { const e = new Error(j.error.message || ''); e.status = j.error.code; throw e; }
+      if (j.promptFeedback && j.promptFeedback.blockReason) m.finish = j.promptFeedback.blockReason;
       const c = (j.candidates || [])[0];
       if (c) {
         for (const p of (c.content && c.content.parts) || []) {
@@ -1795,34 +1930,54 @@ async function runAgent(chat, u) {
         if (c.finishReason && c.finishReason !== 'STOP') m.finish = c.finishReason;
       }
       if (j.usageMetadata) m.usage = j.usageMetadata;
-      if (!paint) paint = requestAnimationFrame(() => { paint = 0; refreshMsg(m); });
+      paint();
     };
-    let err = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const clear = () => { raw = []; m.text = ''; delete m.thoughts; delete m.finish; m.at = Date.now(); };
+    for (let attempt = 0; ;) {
+      err = null;
       try {
-        let ok = false;
-        for (let k = 0; k < keys.length && !ok; k++) {
-          try { await stream(keys[k], S.model, body, ctrl.signal, onChunk); ok = true; }
+        for (let k = 0; k < keys.length; k++) {
+          try { await stream(keys[k], MODEL, body, ctrl.signal, onChunk); break; }
           catch (e) { if (e.name !== 'AbortError' && (e.status === 429 || e.status === 403) && k < keys.length - 1 && !raw.length) continue; throw e; }
         }
-        err = null; break;
+        break;
       } catch (e) {
         err = e;
-        if (e.name === 'AbortError' || raw.length || attempt === 2 || !(!e.status || e.status === 429 || e.status >= 500)) break;
-        await wait(1500 * (attempt + 1));
+        if (e.name === 'AbortError') break;
+        // 這兩種情況換個送法再試，不算重試次數
+        if (e.status === 400 && body.safetySettings && /safety|threshold|harm/i.test(e.message || '')) { safety = null; delete body.safetySettings; clear(); continue; }
+        if (e.status === 400 && old && !raw.length) { canCompact = false; old = null; body.contents = history(); continue; }   // 壓縮版被拒絕時改送完整紀錄
+        // 工具要等整段回覆收完才會執行，所以中途斷線可以安全地整段重來
+        if (attempt >= WAITS.length || !(!e.status || e.status === 429 || e.status >= 500)) break;
+        clear(); m.retry = attempt + 1; m.retryMax = WAITS.length; refreshMsg(m);
+        try { await sleep(WAITS[attempt], ctrl.signal); } catch (x) { err = x; break; }
+        attempt++;
       }
     }
-    cancelAnimationFrame(paint); delete m.streaming; busy = null; updateSend();
-    if (err) { if (err.name === 'AbortError') m.note = '已停止。'; else m.error = explain(err); refreshMsg(m); break; }
-    const calls = raw.filter(p => p.functionCall);
+    paint.cancel(); clearInterval(tick); delete m.streaming; busy = null; updateSend();
+    if (err) {
+      const stop = err.name === 'AbortError';
+      if (stop) m.note = '已停止。'; else m.error = explain(err);
+      refreshMsg(m); return { status: stop ? 'stopped' : 'error', error: m.error };
+    }
+    const used = (m.usage || {}).promptTokenCount || 0, calls = raw.filter(p => p.functionCall);
     if (!m.text.trim() && !m.thoughts && calls.length) {
       // 這一步只有工具呼叫：不顯示空白回覆，用量記到下一張工具卡片
-      m.silent = true; const el = els.get(m.id); if (el) el.remove();
+      m.silent = true; const el = els.get(m.id); if (el) { el.remove(); els.delete(m.id); }
       holder.usage = { usage: m.usage, mid: m.mid, at: m.at, model: m.model }; delete m.usage;
-    } else refreshMsg(m);
+    }
+    if (!calls.length && !m.text.trim()) {
+      // 空回覆或格式錯誤的工具呼叫：自動再試，連續 3 次才放棄
+      if (++empties < 3) { m.silent = !m.usage; m.note = '沒有收到內容，自動再試一次。'; refreshMsg(m); if (m.silent) { const el = els.get(m.id); if (el) el.remove(); } step--; continue; }
+      m.note = '模型連續沒有回傳內容' + (m.finish ? '（' + m.finish + '）' : '') + '。可以再說一次，或換個模型試試。'; refreshMsg(m);
+      return { status: 'error', error: m.note };
+    }
+    empties = 0;
+    if (m.finish && !calls.length) m.note = m.finish === 'MAX_TOKENS' ? '回覆達到長度上限而中斷，輸入「繼續」可以接著做。' : '回覆提前結束（' + m.finish + '）。';
+    refreshMsg(m);
     const keep = raw.filter(p => !(p.thought && !p.thoughtSignature));
-    chat.agent.push({ role: 'model', parts: keep.length ? keep : [{ text: m.text || '（沒有回覆）' }] });
-    if (!calls.length) { if (!m.text.trim() && !m.error) { m.note = '模型沒有回傳內容。可以再說一次，或換個模型試試。'; refreshMsg(m); } break; }
+    chat.agent.push({ role: 'model', parts: keep });
+    if (!calls.length) return { status: 'done' };
     const resp = [];
     for (const p of calls) {
       const out = agentAbort ? { error: '使用者停止了任務。' } : await runTool(chat, p.functionCall, holder);
@@ -1832,15 +1987,21 @@ async function runAgent(chat, u) {
     }
     chat.agent.push({ role: 'user', parts: resp });
     await persist(chat); if (cur === chat) showTotal();
-    if (step === 59) { const n = { id: uid(), role: 'model', text: '', note: '已達單次任務的步數上限（60 步）。輸入「繼續」可以接著做。' }; addMsg(chat, n); }
+    if (opts.report) opts.report();
+    // 保險：連續 6 步都是一模一樣的工具呼叫與結果，多半是卡住了，停下來避免一直花錢
+    const sig = JSON.stringify(calls.map(p => [p.functionCall.name, p.functionCall.args])) + JSON.stringify(resp.map(p => p.functionResponse.response));
+    sameCount = sig === lastSig ? sameCount + 1 : 1; lastSig = sig;
+    if (sameCount >= 6) { say('代理連續 6 次重複同一個動作，已自動停下。可以換個說法，或輸入「繼續」。'); return { status: 'limit' }; }
+    // 任務很長時壓縮較早的步驟；距離上次壓縮至少多 40 則才再做一次，避免快取一直失效
+    if (canCompact && used > COMPACT_AT && chat.agent.length - COMPACT_KEEP - mark >= 40) pack(chat.agent.length - COMPACT_KEEP);
   }
-  busy = null; updateSend();
-  await persist(chat); renderList(); if (cur === chat) showTotal();
-  if (chat.auto) autoTitle(chat);
 }
 
 async function submit() {
-  if (busy) { gameAbort = true; agentStop(); busy.ctrl.abort(); return; }
+  if (active()) {
+    if (activeChat() && activeChat() !== cur) return toast('「' + activeChat().title + '」還在執行，等它完成或先到那裡按停止');
+    stopAll(); return;
+  }
   const inp = $('#input'), text = inp.value.trim();
   if (!text && !pending.length) return;
   if (!activeKeys().length) { openSettings(); toast('請先填入 API 金鑰'); return; }
@@ -1855,9 +2016,11 @@ async function submit() {
   const m = { id: uid(), role: 'model', text: '' }; if (S.imgMode) m.img = true;
   cur.messages.push(u, m);
   pending = []; inp.value = ''; grow(); renderAtts(); clearDraft('new'); clearDraft(cur.id);
+  if (cur.kind === 'agent') cur.messages.pop();
   renderChat(); renderList();
+  persist(cur);   // 先存一次：回覆途中關掉視窗也不會弄丟問題
   if (cur.kind === 'game') return runGame(cur, u, m);
-  if (cur.kind === 'agent') { cur.messages.pop(); renderChat(); return runAgent(cur, u); }
+  if (cur.kind === 'agent') return runAgent(cur, u);
   await run(cur, m);
 }
 function versionsOf(m) {
@@ -1877,7 +2040,7 @@ function showVersion(m, d) {
 const VKEYS = ['text','thoughts','sources','usage','note','error','model','mid','at','thinkMs','images'];
 const snap = m => { const o = {}; VKEYS.forEach(k => { if (m[k] != null) o[k] = m[k]; }); return o; };
 async function delMsg(m) {
-  if (busy) return toast('請先停止目前的回覆');
+  if (active()) return toast('請先停止目前的回覆');
   const c = cur, msgs = c.messages, k = msgs.indexOf(m); if (k < 0) return;
   if (c.kind === 'agent') {
     // 程式代理：刪除整個回合（問題、工具紀錄與回覆），模型的對話紀錄也一起移除
@@ -1900,7 +2063,7 @@ async function delMsg(m) {
   await persist(c); renderChat(); renderList(); showTotal();
 }
 async function regen() {
-  if (busy || !cur) return;
+  if (active() || !cur) return;
   const last = cur.messages[cur.messages.length - 1]; if (!last || last.role !== 'model') return;
   if (cur.kind === 'agent') {
     let i = cur.messages.length - 1; while (i >= 0 && !(cur.messages[i].role === 'user' && typeof cur.messages[i].ai === 'number')) i--;
@@ -1975,7 +2138,8 @@ $('#chatList').addEventListener('click', async e => {
     inp.onblur = () => done(true);
   } else if (b.dataset.act === 'delete') {
     if (!b.classList.contains('warn')) { b.classList.add('warn'); b.textContent = '確定刪除'; setTimeout(() => { if (b.isConnected) { b.classList.remove('warn'); b.textContent = '刪除'; } }, 3000); return; }
-    if (busy && cur === c) busy.ctrl.abort();
+    if (activeChat() === c) stopAll();
+    c.deleted = true;
     chats = chats.filter(x => x !== c); await DB.del(id);
     if (cur === c) { cur = null; S.last = ''; saveS(); renderChat(); }
     renderList();
@@ -2064,8 +2228,10 @@ async function loadModels(quiet) {
 }
 function openSettings() {
   $('#provider').value = S.provider; $('#vkey').value = S.vkey; $('#vproject').value = S.vproject; $('#vlocation').value = S.vlocation; showProvider();
-  $('#key1').value = S.key1; $('#key2').value = S.key2; $('#customModel').value = S.customModel; $('#system').value = S.system; $('#noEmoji').checked = S.noEmoji; $('#lenient').checked = S.lenient; $('#diagrams').checked = S.diagrams;
+  $('#key1').value = S.key1; $('#key2').value = S.key2; $('#customModel').value = S.customModel; $('#system').value = S.system; $('#noEmoji').checked = S.noEmoji; $('#lenient').checked = S.lenient; $('#diagrams').checked = S.diagrams; $('#compactHistory').checked = S.compactHistory !== false; $('#agentMaxSteps').value = String(Math.max(0, Math.floor(Number(S.agentMaxSteps) || 0)));
   gemEditorFill();
+  $('#ver').textContent = 'Gemini 對話台 v' + VERSION + (LOCAL ? '（Windows 本機版）' : '');
+  $('#claudeField').hidden = !LOCAL; $('#claudeTasks').checked = S.claudeTasks !== false;
   $('#godotField').hidden = !LOCAL; $('#godotExe').value = S.godotExe || ''; $('#godotFound').innerHTML = '';
   $('#useTemp').checked = S.useTemp; $('#temp').value = S.temp; $('#temp').disabled = !S.useTemp; $('#tempVal').textContent = Number(S.temp).toFixed(1);
   $('#fx').value = S.fx; $('#thoughts').checked = S.thoughts; $('#enterSend').checked = S.enterSend; $('#theme').value = S.theme; $('#font').value = S.font || 'claude';
@@ -2095,6 +2261,9 @@ $('#builtinModels').onclick = () => { if (isVertex()) { S.vmodels = null; if (!V
 $('#customModel').onchange = e => { S.customModel = e.target.value.trim(); if (S.customModel) S.model = S.customModel; saveS(); modelOptions(); };
 $('#system').onchange = e => { S.system = e.target.value; saveS(); };
 $('#diagrams').onchange = e => { S.diagrams = e.target.checked; saveS(); };
+$('#claudeTasks').onchange = e => { S.claudeTasks = e.target.checked; saveS(); };
+$('#compactHistory').onchange = e => { S.compactHistory = e.target.checked; saveS(); };
+$('#agentMaxSteps').onchange = e => { S.agentMaxSteps = Math.min(9999, Math.max(0, parseInt(e.target.value, 10) || 0)); e.target.value = String(S.agentMaxSteps); saveS(); };
 $('#lenient').onchange = e => { S.lenient = e.target.checked; saveS(); };
 $('#noEmoji').onchange = e => { S.noEmoji = e.target.checked; saveS(); renderChat(); };
 let gemEditing = '';
@@ -2132,9 +2301,10 @@ $('#exportBtn').onclick = () => {
 $('#importBtn').onclick = () => $('#importFile').click();
 $('#importFile').onchange = async e => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  if (active()) return toast('請先停止目前的回覆');
   try {
     const j = JSON.parse(await readAs(f, 'readAsText')); let n = 0;
-    for (const c of j.chats || []) { if (!c || !c.id || !Array.isArray(c.messages)) continue; const i = chats.findIndex(x => x.id === c.id); if (i >= 0) chats[i] = c; else chats.push(c); await DB.put(c); n++; }
+    for (const c of j.chats || []) { if (!c || !c.id || !Array.isArray(c.messages)) continue; c.title = String(c.title || '匯入的對話'); c.updated = c.updated || Date.now(); healAgent(c); const i = chats.findIndex(x => x.id === c.id); if (i >= 0) chats[i] = c; else chats.push(c); await DB.put(c); n++; }
     if (cur) cur = chats.find(x => x.id === cur.id) || null;
     renderList(); renderChat(); toast('已匯入 ' + n + ' 則對話');
   } catch { toast('這不是有效的匯出檔'); }
@@ -2142,7 +2312,8 @@ $('#importFile').onchange = async e => {
 $('#clearAll').onclick = async e => {
   const b = e.currentTarget;
   if (b.dataset.sure !== '1') { b.dataset.sure = '1'; b.textContent = '再按一次確定清除'; setTimeout(() => { b.dataset.sure = ''; b.textContent = '清除所有對話'; }, 3000); return; }
-  if (busy) busy.ctrl.abort();
+  if (active()) stopAll();
+  chats.forEach(c => { c.deleted = true; });
   chats = []; cur = null; S.last = ''; saveS(); await DB.clear(); renderList(); renderChat(); b.dataset.sure = ''; b.textContent = '清除所有對話'; toast('已清除');
 };
 
@@ -2180,7 +2351,7 @@ document.addEventListener('keydown', e => {
   const mod = e.metaKey || e.ctrlKey, k = (e.key || '').toLowerCase();
   if (mod && e.shiftKey && k === 'o') { e.preventDefault(); if (!overlay) newChat(); return; }
   if (mod && !e.shiftKey && k === 'k') { e.preventDefault(); if (overlay) return; if (narrow()) $('#app').classList.add('drawer'); else if (!S.sideOpen) { S.sideOpen = true; saveS(); applySide(); } $('#search').focus(); return; }
-  if (e.key === 'Escape' && !overlay && busy) { e.preventDefault(); gameAbort = true; busy.ctrl.abort(); return; }
+  if (e.key === 'Escape' && !overlay && active() && activeChat() === cur) { e.preventDefault(); stopAll(); return; }
   if (e.key === 'Escape' && !overlay && editing) { $('#cancelEdit').click(); }
 });
 
@@ -2192,16 +2363,93 @@ function fit() { const vh = vv ? vv.height : window.innerHeight; document.docume
 if (vv) { vv.addEventListener('resize', fit); vv.addEventListener('scroll', fit); }
 window.addEventListener('resize', fit);
 
+window.addEventListener('beforeunload', e => { if (job) { e.preventDefault(); e.returnValue = ''; } });
+
+/* ===================== Claude 指派任務（只在 Windows 本機版） =====================
+   Claude 桌面版的「遙控」擴充功能把任務交給本機伺服器排隊；這個視窗定時領取、用平常的程式代理執行，再回報進度。
+   金鑰留在瀏覽器裡，不會送到伺服器或 Claude。核准方式沿用使用者的設定，Claude 無法代替使用者按允許。 */
+const PAGE = uid();
+let remote = null;      // 正在執行的 Claude 任務：{ id, chat, from, status, error }
+let polling = false, infoSent = '';
+const remoteInfo = () => ({
+  version: VERSION, enabled: S.claudeTasks !== false, has_key: activeKeys().length > 0, provider: S.provider, model: S.model, think: S.think[S.model] || '',
+  models: modelList().map(m => m.id).concat(S.customModel ? [S.customModel] : []), root: S.agentRoot, mode: S.agentMode || 'ask', max_steps: Number(S.agentMaxSteps) || 0, godot_exe: !!S.godotExe,
+  chats: chats.filter(c => c.kind === 'agent').sort((a, b) => b.updated - a.updated).slice(0, 8).map(c => ({ id: c.id, title: c.title, root: c.root }))
+});
+function remoteSnap() {
+  const ms = remote.chat ? remote.chat.messages.slice(remote.from) : [], tools = ms.filter(m => m.role === 'tool');
+  const files = [...new Set(tools.filter(m => (m.name === 'write_file' || m.name === 'edit_file') && m.status === 'ok').map(m => String(m.args.path).replace(/\\/g, '/')))];
+  const check = tools.filter(m => m.name === 'godot_check' && (m.status === 'ok' || m.status === 'err')).pop();
+  const wait = tools.find(m => m.status === 'wait'), texts = ms.filter(m => m.role === 'model' && m.text.trim());
+  const cost = chatCost({ messages: ms }), last = ms[ms.length - 1];
+  return {
+    id: remote.id, status: remote.status || (wait ? 'waiting' : 'running'), error: remote.error || '', chat_id: remote.chat ? remote.chat.id : '', title: remote.chat ? remote.chat.title : '',
+    steps: tools.length, files, usd: cost ? cost.usd : 0,
+    todos: ((remote.chat && remote.chat.todos) || []).slice(0, 20),
+    recent: tools.slice(-5).map(m => { const [v, t] = TOOL_INFO[m.name] || [m.name, () => '']; return v + ' ' + String(t(m.args || {}) || '').slice(0, 100) + (m.status === 'err' ? '（失敗）' : m.status === 'deny' ? '（被拒絕）' : ''); }),
+    waiting: wait ? (TOOL_INFO[wait.name] || [wait.name])[0] + ' ' + String(TOOL_INFO[wait.name][1](wait.args || {}) || '').slice(0, 300) : '',
+    check: check ? { ok: check.status === 'ok', text: clip(check.out, 3000) } : null,
+    text: texts.length ? clip(texts[texts.length - 1].text, 6000) : '', note: (last && last.note) || ''
+  };
+}
+const report = () => remote ? api('task-update', { page: PAGE, snap: remoteSnap() }).catch(() => {}) : null;
+async function runRemote(t) {
+  remote = { id: t.id, chat: null, from: 0 };
+  try {
+    if (t.model && !remoteInfo().models.includes(t.model)) throw new Error('對話台沒有這個模型：' + t.model + '。可用：' + remoteInfo().models.join('、'));
+    let c = null;
+    if (t.chat_id) {
+      c = chats.find(x => x.id === t.chat_id && x.kind === 'agent');
+      if (!c) throw new Error('找不到要接續的任務對話：' + t.chat_id);
+    } else {
+      c = { id: uid(), kind: 'agent', title: String(t.title || t.prompt).replace(/\s+/g, ' ').slice(0, 30), created: Date.now(), updated: Date.now(), messages: [], gem: '', root: t.root, mode: S.agentMode || 'ask', godot: await hasGodotProject(t.root), byClaude: true };
+      if (t.godot) c.godot = true;
+      chats.push(c);
+    }
+    const u = { id: uid(), role: 'user', text: t.prompt, atts: [], byClaude: true };
+    remote.chat = c; remote.from = c.messages.length; c.messages.push(u);
+    // 使用者正在打字或編輯時不搶走畫面
+    if (!$('#input').value.trim() && !pending.length && !editing && $('#modal').hidden) openChat(c.id); else { renderList(); toast('Claude 指派了任務：' + c.title); }
+    persist(c); report();
+    const r = await runAgent(c, u, { model: t.model, think: t.think, maxSteps: t.max_steps, report });
+    remote.status = r.status; remote.error = r.error || '';
+  } catch (e) { remote.status = 'error'; remote.error = e.message; }
+  // 最後的結果一定要送到，失敗就多試幾次
+  for (let i = 0; i < 5; i++) { try { await api('task-update', { page: PAGE, snap: remoteSnap() }); break; } catch { await sleep(1500); } }
+  remote = null; poll();
+}
+async function poll() {
+  if (polling) return; polling = true;
+  try {
+    const info = JSON.stringify(remoteInfo()), body = { page: PAGE, busy: !!active() || !!remote, running: remote ? remote.id : '' };
+    if (info !== infoSent) body.info = JSON.parse(info);
+    const j = await api('task-poll', body);
+    infoSent = j.need_info ? '' : info;
+    if (j.stop && remote && remote.id === j.stop) stopAll();
+    if (j.task) runRemote(j.task);
+  } catch (e) {
+    infoSent = '';
+    if (e.status === 403 && !active()) { saveDraft(true); location.reload(); }   // 伺服器重新啟動過，換新的權杖
+  } finally { polling = false; }
+}
+function startRemote() {
+  if (!LOCAL) return;
+  // 佔用一個鎖，瀏覽器就不會把縮小的視窗整個凍結
+  if (navigator.locks) navigator.locks.request('gemini-harness-' + PAGE, () => new Promise(() => {})).catch(() => {});
+  const loop = () => { poll(); ticker(loop, 2000); };
+  loop();
+}
+
 /* ---------- 啟動 ---------- */
 (async () => {
   applyTheme(); applySide(); fit(); modelOptions(); applyImgMode();
   $('#searchToggle').setAttribute('aria-pressed', S.search);
   await DB.open();
   chats = await DB.all();
-  chats.forEach(c => { if (!c.kind && c.messages.some(m => m.stage)) c.kind = 'game'; });
+  chats.forEach(c => { if (!c.kind && c.messages.some(m => m.stage)) c.kind = 'game'; healAgent(c); });
   delete S.gameMode;
   cur = chats.find(c => c.id === S.last) || null;
-  renderList(); renderChat(); loadDraft();
+  renderList(); renderChat(); loadDraft(); startRemote();
   if ('serviceWorker' in navigator && location.protocol === 'https:' && /\.github\.io$/.test(location.hostname)) navigator.serviceWorker.register('sw.js').catch(() => {});
   if (!isVertex() && (S.key1 || S.key2) && Date.now() - S.modelsAt > 216e5) loadModels(true);
 })();
